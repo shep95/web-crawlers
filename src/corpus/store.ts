@@ -1,3 +1,4 @@
+import { renewalDeadline } from "./lease-renewal.js";
 import { assertSnapshotLease, type SnapshotLeaseFence } from "./snapshot-lease.js";
 import Database from "better-sqlite3";
 import { isExcludedUrl } from "./host-policy.js";
@@ -287,6 +288,15 @@ export class SqliteCorpus implements Corpus {
         out.push({ ...p, state: "leased", lease_until: now + leaseMs, attempts: p.attempts + 1, lifecycle: "leased", lifecycle_at: ts, lifecycle_reason: reason, previous_state: p.state } as ResourceRow);
       }
       return out;
+    }).immediate();
+  }
+
+  async renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number> {
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+      const next = renewalDeadline(id, row, fence, leaseMs);
+      this.db.prepare(`UPDATE resources SET lease_until = ? WHERE id = ?`).run(next, id);
+      return next;
     }).immediate();
   }
 

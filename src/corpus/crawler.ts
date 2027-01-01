@@ -1,3 +1,4 @@
+import { CRAWL_LEASE_MS, renewalDue } from "./lease-renewal.js";
 import { LostLeaseError } from "./snapshot-lease.js";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
@@ -180,7 +181,7 @@ export class AutonomousCrawler extends EventEmitter {
     if (reservations.length === 0) return 0;
     let used = 0;
     try {
-      const batch = await this.store.lease(reservations.length, 5 * 60_000, now, this.deps.profile);
+      const batch = await this.store.lease(reservations.length, CRAWL_LEASE_MS, now, this.deps.profile);
       if (batch.length > reservations.length) throw new Error("store returned more leases than requested");
       for (const r of batch) {
         const release = reservations[used++];
@@ -266,6 +267,11 @@ export class AutonomousCrawler extends EventEmitter {
     const iso = () => new Date(this.deps.now()).toISOString();
     const lc = new Progress(store, row.id, row.lifecycle ?? "leased");
     const leaseFence = { attempt: row.attempts, now: () => this.deps.now() };
+    let deadline = row.lease_until;
+    // Renewal at I/O and extraction boundaries; no detached heartbeat may race finish.
+    const renew = async () => {
+      if (renewalDue(deadline, this.deps.now())) deadline = await store.renewLease(row.id, leaseFence, CRAWL_LEASE_MS);
+    };
     // Scheduling state while a retry is pending: revisits stay searchable with their last good snapshot.
     const resting: ResourceState = row.duplicate_of || row.indexed_at ? "indexed" : revisit ? "unavailable" : "queued";
     try {
@@ -273,6 +279,7 @@ export class AutonomousCrawler extends EventEmitter {
         if (err instanceof FetchBlockedError) throw err;
         return { allowed: null, crawlDelay: null, sitemaps: [] as string[] };
       });
+      await renew();
       if (rb.allowed === false) {
         await lc.to("restricted", "robots_disallow", "robots.txt disallows this URL for our user agent; not fetched");
         await store.finish(row.id, "skipped", now + 30 * DAY, { last_error: "robots.txt disallow", failures: 0 });
@@ -290,7 +297,9 @@ export class AutonomousCrawler extends EventEmitter {
       if (row.etag) conditional["if-none-match"] = row.etag;
       if (row.last_modified) conditional["if-modified-since"] = row.last_modified;
       await store.event(row.id, revisit ? "revisit" : "retrieve", `${this.id}: ${row.url}`);
+      await renew();
       let res = await this.deps.fetch(row.url, conditional);
+      await renew();
       if (res.body.length > this.maxBodyBytes) throw new Error("retrieval exceeded reserved decoded-body cap");
       return await withBodyBudget(res.body.length, async () => {
       const transport = `HTTP ${res.status}, ${res.body.length} bytes${res.truncated ? " (truncated at byte cap)" : ""}${res.redirects.length ? `, ${res.redirects.length} redirect(s)` : ""}`;
@@ -330,9 +339,11 @@ export class AutonomousCrawler extends EventEmitter {
 
       let shared = new Map<string, unknown>();
       let record = await analyzeResponse(res, { sourceType: "url", enrich: this.deps.enrich && !revisit, onShared: (s) => (shared = s) });
+      await renew();
       // Selective rendering: only when the delivered HTML is an empty app shell.
       if (this.deps.renderer && looksJsDependent(record, String(shared.get("plainText") ?? ""))) {
         const html = await this.deps.renderer.render(res.finalUrl).catch(() => null);
+        await renew();
         if (html) {
           res = { ...res, body: Buffer.from(html, "utf8"), headers: { ...res.headers, "content-type": "text/html; charset=utf-8" } };
           delete res.headers["content-encoding"];
@@ -341,6 +352,7 @@ export class AutonomousCrawler extends EventEmitter {
           await store.event(row.id, "rendered", "JS-dependent page rendered with headless Chromium");
         }
       }
+      await renew();
       // An error page went through transport-level extractors only: the resource's content was not inspected.
       if (errorResponse) await store.setStage(row.id, { kind: record.kind, mime: record.mimeType });
       const extractors = record.processing.extractors.map((e) => e.id.split("@")[0]).join(",");
@@ -358,6 +370,7 @@ export class AutonomousCrawler extends EventEmitter {
         await addCrawlerObservations(record, row, { revisit, changedFields: wasAvailable ? [`4.httpStatus`] : null, prevFetchedAt: prev?.fetched_at ?? null, dupOf: null, store, crawlerId: this.id, pattern });
         redactRecord(record);
         record.categories = honestCategories(coverage(record.fields, record.kind, record.processing.extractors, record.httpStatus, record.format?.id), record.fields, record.httpStatus);
+        await renew();
         await store.saveSnapshot(row.id, record, { text: "", changedFields: wasAvailable ? ["4.httpStatus"] : null, index: false, leaseFence });
         await store.finish(row.id, "unavailable", now + 7 * DAY, {
           indexed_at: null, title: record.title, description: record.description, content_hash: record.contentHash, etag: res.headers.etag ?? null, last_modified: res.headers["last-modified"] ?? null,
@@ -393,6 +406,7 @@ export class AutonomousCrawler extends EventEmitter {
       await lc.to("validated", issues.length ? "issues" : "clean", issues.join(", ") || "no issues");
 
       const index = !dupOf;
+      await renew();
       await store.saveSnapshot(row.id, record, { text: cleanText, changedFields, index, leaseFence });
       const changed = Boolean(prev && changedFields);
       await store.finish(row.id, "indexed", now + this.revisitInterval(row.change_count + (changed ? 1 : 0), changed ? 0 : row.unchanged_count + (prev ? 1 : 0)), {
@@ -427,10 +441,10 @@ export class AutonomousCrawler extends EventEmitter {
       this.emit("processed", { id: row.id, url: row.url, state: index ? "indexed" : "duplicate", lifecycle: lc.cur });
       });
     } catch (err) {
-      // A rejected snapshot belongs to an obsolete claim. Do not attempt to
+      // A rejected renewal or snapshot belongs to an obsolete claim. Do not attempt to
       // settle it, release its host, or change the replacement worker's state.
       if (err instanceof LostLeaseError) {
-        await store.event(row.id, "stale_snapshot_rejected", err.message).catch(() => undefined);
+        await store.event(row.id, "stale_claim_rejected", err.message).catch(() => undefined);
         return;
       }
       const msg = (err as Error).message.slice(0, 300);

@@ -1,4 +1,5 @@
-import { assertSnapshotLease, type SnapshotLeaseFence } from "./snapshot-lease.js";
+import { renewalDeadline } from "./lease-renewal.js";
+import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence } from "./snapshot-lease.js";
 import pg from "pg";
 import { withLeaseTransaction } from "./lease-transaction.js";
 import { pgTsQuery } from "./query-terms.js";
@@ -455,6 +456,28 @@ export class PgCorpus implements Corpus {
       }
     }
     return picked;
+  }
+
+  async renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Match acquisition order: host first, then resource, to avoid deadlocks.
+      const host = (await client.query<{ host: string; leased_until: string }>(`SELECT h.host, h.leased_until FROM hosts h JOIN resources r ON r.host = h.host WHERE r.id = $1 FOR UPDATE OF h`, [id])).rows[0];
+      if (!host) throw new LostLeaseError(id);
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null }>(`SELECT host, state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if (!row || row.host !== host.host) throw new LostLeaseError(id);
+      const next = renewalDeadline(id, row, fence, leaseMs, host.leased_until);
+      await client.query(`UPDATE resources SET lease_until = $2 WHERE id = $1`, [id, next]);
+      await client.query(`UPDATE hosts SET leased_until = $2 WHERE host = $1`, [host.host, next]);
+      await client.query("COMMIT");
+      return next;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async touchHost(host: string, delayMs: number, now: number): Promise<void> {

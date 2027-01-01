@@ -168,6 +168,8 @@ export interface Corpus {
   dueCount(now: number): Promise<number>;
   /** Lease up to n due resources, at most one in flight per host across all workers. */
   lease(n: number, leaseMs: number, now: number, profile?: CrawlerProfile): Promise<ResourceRow[]>;
+  /** Extend a still-current claim; reject expired/replaced claims rather than revive them. */
+  renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number>;
   touchHost(host: string, delayMs: number, now: number): Promise<void>;
   hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void>;
   get(id: number): Promise<ResourceRow | undefined>;
