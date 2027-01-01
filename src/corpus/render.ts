@@ -20,7 +20,7 @@ export function playwrightRenderer(opts: { timeoutMs?: number; maxConcurrent?: n
     return browser;
   };
   return {
-    async render(url: string): Promise<string | null> {
+    async render(url, options): Promise<string | null> {
       if (active >= max) return null; // never queue unbounded browser work
       active++;
       try {
@@ -34,6 +34,12 @@ export function playwrightRenderer(opts: { timeoutMs?: number; maxConcurrent?: n
           });
           const page = await ctx.newPage();
           await page.goto(url, { waitUntil: "networkidle", timeout: opts.timeoutMs ?? 20_000 });
+          if (options?.onAccessibility) {
+            const cdp = await ctx.newCDPSession(page);
+            const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as { nodes: Array<{ ignored?: boolean; role?: { value?: string }; name?: { value?: string } }> };
+            options.onAccessibility(nodes.filter((n) => !n.ignored && !["none", "generic", "InlineTextBox", "StaticText"].includes(n.role?.value ?? "none")).slice(0, 400)
+              .map((n) => ({ role: n.role!.value!, name: String(n.name?.value ?? "").slice(0, 120) })));
+          }
           return await page.content();
         } finally {
           await ctx.close();

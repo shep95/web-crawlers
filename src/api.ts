@@ -29,6 +29,9 @@ import { registerCorpusRoutes } from "./http/corpus-routes.js";
 import { registerTextRoutes } from "./http/text-routes.js";
 import { registerDomainIntelRoutes } from "./http/domain-routes.js";
 import { registerPersonRoutes } from "./http/person-routes.js";
+import { registerMetaRoutes } from "./http/meta-routes.js";
+import { openLedger } from "./metaintel/ledger.js";
+import { createCollector } from "./metaintel/collector.js";
 import { memoryStatus } from "./corpus/memory-guard.js";
 import { openCorpus } from "./corpus/pg-store.js";
 import type { Corpus, CrawlerProfile } from "./corpus/types.js";
@@ -109,14 +112,19 @@ export async function buildApp(config: AppConfig, opts: BuildOptions = {}): Prom
   const profiles = (process.env.CRAWLER_PROFILES ?? process.env.CRAWLER_PROFILE ?? "generalist,datasets,media,documents,refresh")
     .split(",").map((p) => p.trim()).filter(Boolean) as CrawlerProfile[];
   const renderer = process.env.RENDER_JS === "on" ? playwrightRenderer() : null;
-  const crawlers = crawlerOn ? profiles.map((profile) => new AutonomousCrawler({ store, profile, renderer })) : [];
+  const ledger = openLedger();
+  const observe = createCollector(ledger, { lookups: process.env.METAINTEL_LOOKUPS === "on", renderer });
+  const crawlers = crawlerOn ? profiles.map((profile) => new AutonomousCrawler({ store, profile, renderer, observe })) : [];
   registerCorpusRoutes(app, { store, crawlers, keys, topicalDiscovery: process.env.TOPICAL_DISCOVERY !== "off" });
   registerTextRoutes(app, { store });
   registerDomainIntelRoutes(app);
+  registerMetaRoutes(app, { store, ledger });
   registerPersonRoutes(app, { store, topicalDiscovery: process.env.TOPICAL_DISCOVERY !== "off" });
   app.addHook("onReady", async () => crawlers.forEach((c) => c.start()));
   app.addHook("onClose", async () => {
     await Promise.all(crawlers.map((c) => c.stop()));
+    await observe.idle();
+    await ledger.close();
     await renderer?.close();
     if (!opts.corpus) await store.close();
   });

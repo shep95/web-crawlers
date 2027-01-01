@@ -7,6 +7,7 @@ import { htmlExtractor } from "./html.js";
 import { isoBmffExtractor } from "./isobmff.js";
 import { ocrExtractor } from "./ocr.js";
 import { httpExtractor } from "./http.js";
+import { metaintelExtractor } from "./metaintel.js";
 import { audioVideoExtractor, imageExtractor } from "./media.js";
 import { emailExtractor, privacyExtractor, textExtractor } from "./text.js";
 import { textIntelligenceExtractor } from "./text-intel.js";
@@ -25,6 +26,7 @@ import { webArchiveExtractor } from "./web-archive.js";
  */
 export const EXTRACTORS: Extractor[] = [
   httpExtractor,
+  metaintelExtractor,
   htmlExtractor,
   imageExtractor,
   audioVideoExtractor,

@@ -27,7 +27,7 @@ const log = pino({ name: "crawler" });
 
 export interface Renderer {
   /** Render a JS-dependent page; returns rendered HTML or null when unavailable. */
-  render(url: string): Promise<string | null>;
+  render(url: string, options?: { onAccessibility?: (nodes: Array<{ role: string; name: string }>) => void }): Promise<string | null>;
 }
 
 export interface CrawlerDeps {
@@ -47,6 +47,8 @@ export interface CrawlerDeps {
   profile?: CrawlerProfile;
   /** Optional selective JS renderer (Playwright) for pages that need it. */
   renderer?: Renderer | null;
+  /** Optional observer of each inspected page (metadata history). Its failure never affects the crawl. */
+  observe?: (o: { url: string; record: ResourceRecord; response: SafeResponse; text: string; at: number }) => Promise<void>;
   /** Name shown in events/status, e.g. "datasets-1". */
   name?: string;
 }
@@ -72,7 +74,7 @@ export function looksJsDependent(record: ResourceRecord, text: string): boolean 
 
 export class AutonomousCrawler extends EventEmitter {
   private store: Corpus;
-  private deps: Required<Omit<CrawlerDeps, "limits" | "store" | "renderer">> & { limits: CrawlLimits; renderer: Renderer | null };
+  private deps: Required<Omit<CrawlerDeps, "limits" | "store" | "renderer" | "observe">> & { limits: CrawlLimits; renderer: Renderer | null; observe?: CrawlerDeps["observe"] };
   private running = false;
   private stopping = false;
   private inFlight = new Set<Promise<void>>();
@@ -107,6 +109,7 @@ export class AutonomousCrawler extends EventEmitter {
       urlPolicy: deps.urlPolicy ?? checkUrl,
       profile,
       renderer: deps.renderer ?? null,
+      observe: deps.observe,
       name: deps.name ?? `${profile}-${randomBytes(3).toString("hex")}`,
     };
     this.id = this.deps.name;
@@ -341,6 +344,7 @@ export class AutonomousCrawler extends EventEmitter {
         if (wasAvailable) await store.event(row.id, change, `HTTP ${row.http_status} → ${res.status}; removed from the search index`);
         await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: record.fields.length, categories: 0, ms: Date.now() - t0 });
         await store.event(row.id, "not_indexed", `${final} (${reason})`);
+        await this.deps.observe?.({ url: row.url, record, response: res, text: "", at: now }).catch(() => undefined);
         this.processed++;
         this.emit("processed", { id: row.id, url: row.url, state: "unavailable", lifecycle: lc.cur });
         return;
@@ -390,6 +394,8 @@ export class AutonomousCrawler extends EventEmitter {
       if (dupOf) await store.event(row.id, "duplicate", `identical bytes to resource #${dupOf}; not indexed separately`);
       if (changed) await store.event(row.id, "changed", `fields changed: ${changedFields!.join(", ") || "(content bytes only)"}`);
       await store.event(row.id, index ? "indexed" : "not_indexed", `${record.fields.length} observations, ${observedCats}/41 categories observed`);
+
+      await this.deps.observe?.({ url: row.url, record, response: res, text: cleanText, at: now }).catch(() => undefined);
 
       const nested = shared.get("archiveEntries") as NestedEntry[] | undefined;
       if (nested?.length) await this.processArchiveEntries(row, res, nested);
