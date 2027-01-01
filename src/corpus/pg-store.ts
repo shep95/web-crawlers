@@ -260,18 +260,19 @@ export class PgCorpus implements Corpus {
     return deleted;
   }
 
-  /** True once every indexed document has a title vector ("title-vectors-v1" recorded); searches then rank title matches first. */
+  /** True once every indexed document has a title vector ("title-vectors-v2" recorded); searches then rank title matches first. */
   titlesReady = false;
   async checkTitlesReady(): Promise<boolean> {
     try {
-      this.titlesReady = (await this.q(`SELECT 1 FROM data_migrations WHERE id = 'title-vectors-v1'`)).rowCount === 1;
+      this.titlesReady = (await this.q(`SELECT 1 FROM data_migrations WHERE id = 'title-vectors-v2'`)).rowCount === 1;
     } catch {
       this.titlesReady = false;
     }
     return this.titlesReady;
   }
-  /** Copies title vectors for documents indexed before corpus_titles existed: id order, 2000 at a time, resumable. */
+  /** Repairs all missing title vector rows, including holes before the highest existing ID. */
   async backfillTitles(batch = 2000): Promise<number> {
+    if (!Number.isSafeInteger(batch) || batch < 1 || batch > 10_000) throw new RangeError("invalid title-vector batch size");
     let total = 0;
     try {
       // A previous release built idx_docs_title_tsv concurrently; a build cancelled by a redeploy leaves an
@@ -280,23 +281,37 @@ export class PgCorpus implements Corpus {
         await this.q(`DROP INDEX CONCURRENTLY IF EXISTS idx_docs_title_tsv`).catch(() => undefined);
       }
       if (await this.checkTitlesReady()) return 0;
-      let after = Number((await this.q<{ m: string | null }>(`SELECT MAX(resource_id) m FROM corpus_titles`)).rows[0].m ?? 0);
+      // Begin at zero on every repair pass: the previous MAX(title id) cursor could
+      // skip holes created by concurrent writes or an interrupted bootstrap.
+      let after = "0";
       for (;;) {
-        const r = await this.q<{ m: string | null; n: string }>(
-          `WITH b AS (SELECT resource_id, title FROM corpus_docs WHERE resource_id > $1 ORDER BY resource_id LIMIT $2),
-                ins AS (INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM b ON CONFLICT (resource_id) DO NOTHING)
-           SELECT MAX(resource_id) m, COUNT(*) n FROM b`,
+        const r = await this.q<{ m: string | null; n: string; inserted: string }>(
+          `WITH b AS (
+              SELECT d.resource_id, d.title FROM corpus_docs d
+              WHERE d.resource_id > $1 AND NOT EXISTS (SELECT 1 FROM corpus_titles t WHERE t.resource_id = d.resource_id)
+              ORDER BY d.resource_id LIMIT $2 FOR UPDATE OF d
+            ), ins AS (
+              INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM b
+              ON CONFLICT (resource_id) DO NOTHING RETURNING resource_id
+            )
+            SELECT MAX(resource_id) m, COUNT(*) n, (SELECT COUNT(*) FROM ins) inserted FROM b`,
           [after, batch],
         );
-        const n = Number(r.rows[0].n);
-        if (!n) break;
-        total += n;
-        after = Number(r.rows[0].m);
+        if (!Number(r.rows[0].n)) break;
+        total += Number(r.rows[0].inserted);
+        // Keep PostgreSQL BIGINT cursors exact even above JS's safe integer range.
+        after = String(r.rows[0].m);
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
-      await this.q(`INSERT INTO data_migrations (id, applied_at) VALUES ('title-vectors-v1', $1) ON CONFLICT (id) DO NOTHING`, [Date.now()]);
-      this.titlesReady = true;
-      await this.event(null, "title_vectors_backfilled", `${total} documents`);
+      // Publish readiness only after inspecting the complete document set, not after
+      // reaching the end of one cursor. If a legacy writer created a new hole, keep
+      // full search enabled and retry repair on the next backfill invocation.
+      await this.q(`INSERT INTO data_migrations (id, applied_at)
+        SELECT 'title-vectors-v2', $1 WHERE NOT EXISTS (
+          SELECT 1 FROM corpus_docs d WHERE NOT EXISTS (SELECT 1 FROM corpus_titles t WHERE t.resource_id = d.resource_id)
+        ) ON CONFLICT (id) DO NOTHING`, [Date.now()]);
+      const ready = await this.checkTitlesReady();
+      await this.event(null, ready ? "title_vectors_backfilled" : "title_vectors_pending", `${total} missing vectors restored`);
     } catch (err) {
       await this.event(null, "title_vectors_backfill_failed", (err as Error).message.slice(0, 200)).catch(() => undefined);
     }
