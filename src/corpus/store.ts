@@ -328,8 +328,15 @@ export class SqliteCorpus implements Corpus {
     this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...patch, id });
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<void> {
-    await this.setStage(id, { ...patch, state, due_at: dueAt, lease_until: null });
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<void> {
+    const final = { ...patch, state, due_at: dueAt, lease_until: null };
+    if (!fence) { await this.setStage(id, final); return; }
+    this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+      assertSnapshotLease(id, row, fence);
+      const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
+      this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...final, id });
+    }).immediate();
   }
 
   async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<LifecycleState> {

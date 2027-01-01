@@ -513,9 +513,27 @@ export class PgCorpus implements Corpus {
     await this.q(`UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<void> {
-    await this.setStage(id, { ...patch, state, due_at: dueAt, lease_until: null });
-    await this.q(`UPDATE hosts SET leased_until = 0 WHERE host = (SELECT host FROM resources WHERE id = $1)`, [id]);
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<void> {
+    const final = { ...patch, state, due_at: dueAt, lease_until: null };
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const host = (await client.query<{ host: string; leased_until: string }>(`SELECT h.host, h.leased_until FROM hosts h JOIN resources r ON r.host = h.host WHERE r.id = $1 FOR UPDATE OF h`, [id])).rows[0];
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null }>(`SELECT host, state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if (fence) {
+        assertSnapshotLease(id, row, fence);
+        if (!host || !row || row.host !== host.host || Number(row.lease_until) !== Number(host.leased_until)) throw new LostLeaseError(id);
+      }
+      const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
+      await client.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map(k => (final as Record<string, unknown>)[k])]);
+      if (host && row && row.host === host.host) await client.query(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host.host]);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<LifecycleState> {

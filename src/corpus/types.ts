@@ -176,7 +176,7 @@ export interface Corpus {
   byUrl(url: string): Promise<ResourceRow | undefined>;
   setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void>;
   /** Final state for this processing round; releases the host lease. */
-  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>): Promise<void>;
+  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void>;
 
   // evidence
   latestSnapshot(resourceId: number): Promise<{ id: number; content_hash: string | null; fetched_at: string } | undefined>;
