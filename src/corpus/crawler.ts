@@ -1,4 +1,5 @@
-import { CRAWL_LEASE_MS, renewalDue } from "./lease-renewal.js";
+import { CRAWL_LEASE_MS } from "./lease-renewal.js";
+import { startLeaseHeartbeat } from "./lease-heartbeat.js";
 import { LostLeaseError, type SnapshotLeaseFence } from "./snapshot-lease.js";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
@@ -267,14 +268,14 @@ export class AutonomousCrawler extends EventEmitter {
     const iso = () => new Date(this.deps.now()).toISOString();
     const leaseFence = { attempt: row.attempts, now: () => this.deps.now() };
     const lc = new Progress(store, row.id, row.lifecycle ?? "leased", leaseFence);
+    const heartbeat = startLeaseHeartbeat({ deadline: row.lease_until, now: leaseFence.now, renew: () => store.renewLease(row.id, leaseFence, CRAWL_LEASE_MS) });
+    const renew = heartbeat.checkpoint;
     const finish = async (state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">>, to: LifecycleState, reason: string | null, detail: string | null = null, publication?: SnapshotPublication) => {
+      await renew();
+      await heartbeat.stop();
+      heartbeat.assertHealthy();
       await store.finish(row.id, state, dueAt, patch, leaseFence, { from: lc.cur, to, reason, detail }, publication);
       lc.cur = to;
-    };
-    let deadline = row.lease_until;
-    // Renewal at I/O and extraction boundaries; no detached heartbeat may race finish.
-    const renew = async () => {
-      if (renewalDue(deadline, this.deps.now())) deadline = await store.renewLease(row.id, leaseFence, CRAWL_LEASE_MS);
     };
     // Scheduling state while a retry is pending: revisits stay searchable with their last good snapshot.
     const resting: ResourceState = row.duplicate_of || row.indexed_at ? "indexed" : revisit ? "unavailable" : "queued";
@@ -479,6 +480,8 @@ export class AutonomousCrawler extends EventEmitter {
       if (cls.kind === "policy") await settle("skipped", cls.reason, "skipped", now + 30 * DAY, "skipped");
       else if (cls.kind === "retryable" && failures < RETRY_POLICY.maxAttempts) await settle("failed_retryable", cls.reason, resting, now + RETRY_POLICY.backoffMs(failures), "retrieve_failed_retrying");
       else await settle("permanently_failed", cls.kind === "retryable" ? `${cls.reason}_retries_exhausted` : cls.reason, "failed", now + 30 * DAY, "failed");
+    } finally {
+      await heartbeat.stop();
     }
   }
 
