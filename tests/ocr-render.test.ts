@@ -5,6 +5,8 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { request } from "undici";
+import { readBoundedBody } from "../src/net/bounded-body.js";
+import type { SafeFetchOptions } from "../src/net/safe-fetch.js";
 import { analyzeResponse } from "../src/metadata/pipeline.js";
 import { shutdownOcr } from "../src/metadata/extractors/ocr.js";
 import { AutonomousCrawler } from "../src/corpus/crawler.js";
@@ -51,8 +53,12 @@ const chromiumAvailable = (() => {
 describe.skipIf(!chromiumAvailable)("selective JS rendering", () => {
   let server: Server;
   let base = "";
+  let forbiddenHits = 0;
   beforeAll(async () => {
     server = createServer((req, res) => {
+      if (req.url === "/forbidden-render" || req.url === "/post-render") { forbiddenHits++; return res.writeHead(200).end("unexpected"); }
+      if (req.url === "/budget-render") return res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><body><main>budget fixture</main><script>fetch('/forbidden-render').catch(()=>{}); fetch('/post-render',{method:'POST'}).catch(()=>{});</script></body></html>`);
+      if (req.url === "/oversized-dom") return res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><body><script>document.body.append('x'.repeat(20000));</script></body></html>`);
       if (req.url === "/app") {
         res.writeHead(200, { "content-type": "text/html" });
         return res.end(`<!doctype html><html lang="en"><head><title>App</title></head><body><div id="root"></div><script>
@@ -72,11 +78,18 @@ describe.skipIf(!chromiumAvailable)("selective JS rendering", () => {
   });
   afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
+  const localRenderFetch = async (url: string, options: SafeFetchOptions): Promise<SafeResponse> => {
+    const res = await request(url, { method: options.method, signal: options.signal, maxRedirections: 0 });
+    const headers = Object.fromEntries(Object.entries(res.headers).map(([k, v]) => [k, String(v)]));
+    const read = await readBoundedBody(res.body, headers["content-encoding"], options.maxEncodedBytes!, options.maxBytes!);
+    return { ...F.response(read.body, headers, url, res.statusCode), ...read };
+  };
+
   it("renders only JS-dependent pages and extracts structured data from the rendered DOM", async () => {
     const store = new SqliteCorpus(":memory:");
-    const renderer = playwrightRenderer({ urlPolicy: (u) => ({ ok: u.startsWith(base) }) });
+    const renderer = playwrightRenderer({ urlPolicy: (u) => ({ ok: new URL(u).origin === base }), fetch: localRenderFetch });
     let renders = 0;
-    const counting = { render: async (u: string) => (renders++, renderer.render(u)) };
+    const counting = { render: async (...args: Parameters<typeof renderer.render>) => (renders++, renderer.render(...args)) };
     const fetcher = async (url: string): Promise<SafeResponse> => {
       const res = await request(url);
       return F.response(Buffer.from(await res.body.arrayBuffer()), Object.fromEntries(Object.entries(res.headers).map(([k, v]) => [k, String(v)])), url, res.statusCode);
@@ -94,6 +107,16 @@ describe.skipIf(!chromiumAvailable)("selective JS rendering", () => {
     expect((await store.byUrl(`${base}/data.csv`))?.state).toBe("indexed"); // link only present after rendering
     await store.close();
   }, 90_000);
+
+  it("blocks unauthorized subrequests and POSTs, rejects oversized rendered output", async () => {
+    const renderer = playwrightRenderer({ urlPolicy: (u) => ({ ok: new URL(u).origin === base }), fetch: localRenderFetch });
+    try {
+      const html = await renderer.render(`${base}/budget-render`, { authorize: async u => !u.endsWith("/forbidden-render") });
+      expect(html).toContain("budget fixture");
+      expect(forbiddenHits).toBe(0);
+      expect(await renderer.render(`${base}/oversized-dom`, { authorize: async () => true, maxDomBytes: 1024 })).toBeNull();
+    } finally { await renderer.close(); }
+  }, 60_000);
 });
 
 describe("OCR language routing (multilingual models from npm, no network)", async () => {

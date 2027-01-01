@@ -30,7 +30,7 @@ const log = pino({ name: "crawler" });
 
 export interface Renderer {
   /** Render a JS-dependent page; returns rendered HTML or null when unavailable. */
-  render(url: string): Promise<string | null>;
+  render(url: string, options?: { authorize?: (url: string) => Promise<boolean>; maxDomBytes?: number }): Promise<string | null>;
 }
 
 export interface CrawlerDeps {
@@ -344,9 +344,12 @@ export class AutonomousCrawler extends EventEmitter {
       await renew();
       // Selective rendering: only when the delivered HTML is an empty app shell.
       if (this.deps.renderer && looksJsDependent(record, String(shared.get("plainText") ?? ""))) {
-        const html = await this.deps.renderer.render(res.finalUrl).catch(() => null);
+        const html = await this.deps.renderer.render(res.finalUrl, {
+          maxDomBytes: this.maxBodyBytes,
+          authorize: async target => this.deps.urlPolicy(target).ok && (await this.deps.robots(target)).allowed !== false,
+        }).catch(() => null);
         await renew();
-        if (html) {
+        if (html && Buffer.byteLength(html, "utf8") <= this.maxBodyBytes) {
           res = { ...res, body: Buffer.from(html, "utf8"), headers: { ...res.headers, "content-type": "text/html; charset=utf-8" } };
           delete res.headers["content-encoding"];
           record = await analyzeResponse(res, { sourceType: "url", enrich: false, onShared: (s) => (shared = s) });
