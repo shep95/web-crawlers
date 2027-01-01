@@ -1,8 +1,8 @@
-import { gunzipSync } from "node:zlib";
+import { inflateIsolated } from "../inflate-worker.js";
 import { C } from "../categories.js";
 import type { ExtractionContext, Extractor } from "../extractor.js";
 import { detectFormat, extensionOf, FORMAT_BY_ID, FORMATS } from "../formats.js";
-import { listZipEntries, readZipEntry } from "../zip.js";
+import { listZipEntries, readZipEntryIsolated } from "../zip.js";
 
 /** Hard limits for archive enumeration (all levels combined). Overridable by env for operators. */
 export const ARCHIVE_LIMITS = {
@@ -101,14 +101,18 @@ export function tarEntries(buf: Buffer, maxEntries = ARCHIVE_LIMITS.maxEntries):
   return out;
 }
 
-function zipRaw(buf: Buffer, maxEntries: number): RawEntry[] {
+interface AsyncRawEntry extends Omit<RawEntry, "read"> {
+  read: (cap: number, timeoutMs: number, signal?: AbortSignal) => Buffer | Promise<Buffer>;
+}
+
+function zipRaw(buf: Buffer, maxEntries: number): AsyncRawEntry[] {
   return listZipEntries(buf, maxEntries).map((e) => ({
     name: e.name,
     size: e.uncompressedSize,
     compressed: e.compressedSize,
     encrypted: e.encrypted,
     type: e.name.endsWith("/") ? "dir" : "file",
-    read: (cap: number) => readZipEntry(buf, e, cap),
+    read: (cap, timeoutMs, signal) => readZipEntryIsolated(buf, e, cap, { timeoutMs, signal }),
   }));
 }
 
@@ -144,30 +148,35 @@ interface WalkState {
   inflated: number;
   maxRatio: number;
   deadline: number;
+  signal?: AbortSignal;
   errors: Array<{ path: string; error: string }>;
 }
 
-function readCapped(e: RawEntry, cap: number, st: WalkState, path: string): Buffer | null {
+async function readCapped(e: AsyncRawEntry, cap: number, st: WalkState, path: string): Promise<Buffer | null> {
   const room = ARCHIVE_LIMITS.maxTotalBytes - st.inflated;
   if (room <= 0) {
     st.limitsHit.add("max_total_bytes");
     return null;
   }
   try {
-    const out = e.read(Math.min(cap, room));
+    if (st.signal?.aborted || Date.now() >= st.deadline) { st.limitsHit.add("time_budget"); return null; }
+    const out = await e.read(Math.min(cap, room), Math.max(1, st.deadline - Date.now()), st.signal);
     st.inflated += out.length;
     return out;
   } catch (err) {
     const msg = String((err as Error).message ?? err);
-    if ((err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE" || /larger than|buffer/i.test(msg)) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ERR_INFLATE_WORKER_BUSY" || code === "ERR_INFLATE_TIMEOUT" || code === "ABORT_ERR") {
+      st.limitsHit.add(code === "ERR_INFLATE_WORKER_BUSY" ? "worker_capacity" : "time_budget");
+    } else if (code === "ERR_BUFFER_TOO_LARGE" || /larger than|buffer/i.test(msg)) {
       st.bombs.push({ path, ratio: e.compressed ? Math.round(e.size / Math.max(1, e.compressed)) : null, declaredBytes: e.size, reason: `inflates beyond ${Math.min(cap, room)} bytes (declared ${e.size})` });
     } else st.errors.push({ path, error: msg.slice(0, 120) });
     return null;
   }
 }
 
-function walk(buf: Buffer, format: string, prefix: string, depth: number, st: WalkState): number {
-  let raw: RawEntry[];
+async function walk(buf: Buffer, format: string, prefix: string, depth: number, st: WalkState): Promise<number> {
+  let raw: AsyncRawEntry[];
   // +1 so that exceeding the budget is observable (and reported) rather than silent.
   const room = ARCHIVE_LIMITS.maxEntries - st.listed.length + 1;
   if (format === "zip" || format === "epub" || format === "kmz") raw = zipRaw(buf, room);
@@ -179,7 +188,7 @@ function walk(buf: Buffer, format: string, prefix: string, depth: number, st: Wa
       st.limitsHit.add("max_entries");
       break;
     }
-    if (Date.now() > st.deadline) {
+    if (st.signal?.aborted || Date.now() >= st.deadline) {
       st.limitsHit.add("time_budget");
       break;
     }
@@ -213,9 +222,9 @@ function walk(buf: Buffer, format: string, prefix: string, depth: number, st: Wa
         st.limitsHit.add("max_depth");
         continue;
       }
-      const inner = readCapped(e, ARCHIVE_LIMITS.maxNestedArchiveBytes, st, path);
+      const inner = await readCapped(e, ARCHIVE_LIMITS.maxNestedArchiveBytes, st, path);
       if (!inner) continue;
-      const handled = descend(inner, e.name, `${path}!/`, depth + 1, st, path);
+      const handled = await descend(inner, e.name, `${path}!/`, depth + 1, st, path);
       if (handled) continue;
     }
     const inspectable = isManifest || (ext !== null && INSPECTABLE_EXT.has(ext));
@@ -225,7 +234,7 @@ function walk(buf: Buffer, format: string, prefix: string, depth: number, st: Wa
       st.limitsHit.add("max_children");
       continue;
     }
-    const body = readCapped(e, ARCHIVE_LIMITS.maxEntryBytes, st, path);
+    const body = await readCapped(e, ARCHIVE_LIMITS.maxEntryBytes, st, path);
     if (!body) continue;
     if (isManifest) st.manifestTexts.push({ path, text: body.subarray(0, 512 * 1024).toString("utf8") });
     if (st.children.length < ARCHIVE_LIMITS.maxChildren) st.children.push({ name: path, size: e.size, body });
@@ -234,22 +243,27 @@ function walk(buf: Buffer, format: string, prefix: string, depth: number, st: Wa
 }
 
 /** Enumerate a nested container; returns false when the bytes are not a supported container. */
-function descend(bytes: Buffer, name: string, prefix: string, depth: number, st: WalkState, path: string): boolean {
+async function descend(bytes: Buffer, name: string, prefix: string, depth: number, st: WalkState, path: string): Promise<boolean> {
   const det = detectFormat(bytes, null, name);
   try {
     if (det.format === "zip" || det.format === "tar") {
       const rec = { path, format: det.format, entries: 0, depth };
       st.nested.push(rec);
-      rec.entries = walk(bytes, det.format, prefix, depth, st);
+      rec.entries = await walk(bytes, det.format, prefix, depth, st);
       return true;
     }
     if (det.format === "tar_gz" || det.format === "gzip") {
       const room = Math.min(ARCHIVE_LIMITS.maxNestedArchiveBytes, ARCHIVE_LIMITS.maxTotalBytes - st.inflated);
+      if (room <= 0) { st.limitsHit.add("max_total_bytes"); return true; }
+      if (st.signal?.aborted || Date.now() >= st.deadline) { st.limitsHit.add("time_budget"); return true; }
       let out: Buffer;
       try {
-        out = gunzipSync(bytes, { maxOutputLength: Math.max(1, room) });
+        out = await inflateIsolated("gzip", bytes, room, { timeoutMs: Math.max(1, st.deadline - Date.now()), signal: st.signal });
       } catch (err) {
-        st.bombs.push({ path, ratio: null, declaredBytes: bytes.length, reason: `gzip member inflates beyond ${room} bytes: ${(err as Error).message.slice(0, 60)}` });
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ERR_INFLATE_WORKER_BUSY" || code === "ERR_INFLATE_TIMEOUT" || code === "ABORT_ERR") st.limitsHit.add(code === "ERR_INFLATE_WORKER_BUSY" ? "worker_capacity" : "time_budget");
+        else if (code === "ERR_BUFFER_TOO_LARGE") st.bombs.push({ path, ratio: null, declaredBytes: bytes.length, reason: `gzip member inflates beyond ${room} bytes` });
+        else st.errors.push({ path, error: (err as Error).message.slice(0, 120) });
         return true;
       }
       st.inflated += out.length;
@@ -257,12 +271,12 @@ function descend(bytes: Buffer, name: string, prefix: string, depth: number, st:
       if (det.format === "tar_gz") {
         const rec = { path, format: "tar_gz", entries: 0, depth };
         st.nested.push(rec);
-        rec.entries = walk(out, "tar", prefix, depth, st);
+        rec.entries = await walk(out, "tar", prefix, depth, st);
         return true;
       }
       const innerName = name.replace(/\.gz$/i, "");
       st.nested.push({ path, format: "gzip", entries: 1, depth });
-      if (NESTED_EXT.test(innerName) && depth + 1 <= ARCHIVE_LIMITS.maxDepth && descend(out, innerName, `${prefix}`, depth + 1, st, `${prefix}${innerName}`)) return true;
+      if (NESTED_EXT.test(innerName) && depth + 1 <= ARCHIVE_LIMITS.maxDepth && await descend(out, innerName, `${prefix}`, depth + 1, st, `${prefix}${innerName}`)) return true;
       const { ext } = extensionOf(innerName);
       if (ext && INSPECTABLE_EXT.has(ext) && st.children.length < ARCHIVE_LIMITS.maxChildren) st.children.push({ name: `${prefix}${innerName}`, size: out.length, body: out.subarray(0, ARCHIVE_LIMITS.maxEntryBytes) });
       return true;
@@ -304,16 +318,19 @@ export const archiveExtractor: Extractor = {
   async run(ctx) {
     const spec = FORMAT_BY_ID.get(ctx.format)!;
     if (spec.status === "signature_only") return opaque(ctx);
-    const st: WalkState = { listed: [], children: [], manifestTexts: [], nested: [], rejected: [], links: [], encrypted: [], bombs: [], limitsHit: new Set(), inflated: 0, maxRatio: 0, deadline: Date.now() + ARCHIVE_LIMITS.timeMs, errors: [] };
+    const st: WalkState = { listed: [], children: [], manifestTexts: [], nested: [], rejected: [], links: [], encrypted: [], bombs: [], limitsHit: new Set(), inflated: 0, maxRatio: 0, deadline: Date.now() + ARCHIVE_LIMITS.timeMs, signal: ctx.signal, errors: [] };
     const original = ctx.response.body;
     ctx.add(C.technical, "archiveFormat", ctx.format === "tar_gz" ? "tar.gz" : ctx.format, { status: "observed", method: "magic bytes", evidence: ctx.detection.signature ?? undefined });
     let topCount = 0;
     if (ctx.format === "gzip" || ctx.format === "tar_gz") {
       let out: Buffer;
       try {
-        out = gunzipSync(original, { maxOutputLength: ARCHIVE_LIMITS.maxTotalBytes });
+        out = await inflateIsolated("gzip", original, ARCHIVE_LIMITS.maxTotalBytes, { timeoutMs: Math.max(1, st.deadline - Date.now()), signal: st.signal });
       } catch (err) {
-        const tooBig = (err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE";
+        const code = (err as NodeJS.ErrnoException).code;
+        const tooBig = code === "ERR_BUFFER_TOO_LARGE";
+        const limited = code === "ERR_INFLATE_WORKER_BUSY" || code === "ERR_INFLATE_TIMEOUT" || code === "ABORT_ERR";
+        if (limited) { ctx.add(C.quality, "archiveTruncated", [code === "ERR_INFLATE_WORKER_BUSY" ? "worker_capacity" : "time_budget"], { status: "observed", method: "isolated inflate budget" }); return; }
         ctx.add(C.technical, "decompression", tooBig ? `gzip stream exceeds ${ARCHIVE_LIMITS.maxTotalBytes} bytes — not inflated further` : `gzip stream is corrupt: ${(err as Error).message.slice(0, 80)}`, { status: "extraction_failed", method: "gunzip (capped)" });
         if (tooBig) ctx.add(C.access_security, "zipBombSuspected", [{ path: "(gzip stream)", ratio: null, declaredBytes: null, reason: "decompressed size exceeds the archive byte budget" }], { status: "observed", method: "capped gunzip" });
         return;
@@ -323,7 +340,7 @@ export const archiveExtractor: Extractor = {
       ctx.add(C.technical, "maxCompressionRatio", Number((out.length / Math.max(1, original.length)).toFixed(1)), { status: "observed", method: "decompressed ÷ compressed" });
       if (ctx.format === "tar_gz") {
         try {
-          topCount = walk(out, "tar", "", 0, st);
+          topCount = await walk(out, "tar", "", 0, st);
         } catch (err) {
           ctx.add(C.structural, "entries", `tar stream unreadable: ${(err as Error).message.slice(0, 120)}`, { status: "extraction_failed", method: "tar header walk" });
           return;
@@ -334,11 +351,11 @@ export const archiveExtractor: Extractor = {
         ctx.add(C.file_system, "originalFilename", inner, { method: ctx.detection.detail?.originalName ? "gzip FNAME header" : "file name without .gz", status: ctx.detection.detail?.originalName ? "source_declared" : "inferred" });
         topCount = 1;
         st.listed.push({ path: inner, size: out.length, depth: 0 });
-        if (!descend(out, inner, `${inner}!/`, 1, st, inner)) st.children.push({ name: inner, size: out.length, body: out.subarray(0, ARCHIVE_LIMITS.maxEntryBytes) });
+        if (!await descend(out, inner, `${inner}!/`, 1, st, inner)) st.children.push({ name: inner, size: out.length, body: out.subarray(0, ARCHIVE_LIMITS.maxEntryBytes) });
       }
     } else {
       try {
-        topCount = walk(original, ctx.format === "tar" ? "tar" : "zip", "", 0, st);
+        topCount = await walk(original, ctx.format === "tar" ? "tar" : "zip", "", 0, st);
       } catch (err) {
         ctx.add(C.structural, "entries", `directory unreadable: ${(err as Error).message.slice(0, 120)}`, { status: "extraction_failed", method: `${ctx.format} directory` });
         return;

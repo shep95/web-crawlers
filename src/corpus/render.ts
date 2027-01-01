@@ -80,7 +80,8 @@ export function playwrightRenderer(opts: {
           // Cap IPC output before transferring DOM text to the crawler. A hostile
           // script may still allocate memory inside Chromium; this is not a process RSS cap.
           const html = await page.evaluate((cap) => {
-            const text = document.documentElement?.outerHTML ?? "";
+            const doc = (globalThis as unknown as { document: { documentElement?: { outerHTML: string } } }).document;
+            const text = doc.documentElement?.outerHTML ?? "";
             if (text.length > cap || new TextEncoder().encode(text).byteLength > cap) return null;
             return "<!DOCTYPE html>" + text;
           }, Math.max(0, maxDomBytes - 15));
