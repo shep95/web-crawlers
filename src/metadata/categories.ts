@@ -53,7 +53,7 @@ export const CATEGORIES: CategoryDefinition[] = [
     definition: "Machine-readable properties: MIME type, encoding, format, codecs, resolution, compression.",
     appliesTo: ALL, methods: ["http.headers", "magic-bytes", "image-size", "music-metadata", "pdf.header", "signature-first format detection (formats.ts)", "ebml tracks", "sqlite header", "parquet codecs"],
     sensitivity: "public",
-    fields: { mimeType: "string", sniffedType: "string", charset: "string", contentLength: "number", contentEncoding: "string", compressionRatio: "number", server: "string", httpStatus: "number", width: "number", height: "number", format: "string", codec: "string", bitrate: "number", sampleRate: "number", pdfVersion: "string" },
+    fields: { mimeType: "string", sniffedType: "string", charset: "string", contentLength: "number", contentEncoding: "string", compressionRatio: "number", encodedBodyReceivedBytes: "number", encodedBodyAcceptedBytes: "number", encodedBodyTruncated: "boolean", decodedBodyTruncated: "boolean", server: "string", httpStatus: "number", width: "number", height: "number", format: "string", codec: "string", bitrate: "number", sampleRate: "number", pdfVersion: "string" },
     limitations: "No transcoding/probing beyond container headers.",
   },
   {

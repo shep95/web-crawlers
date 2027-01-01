@@ -57,10 +57,20 @@ describe("safeFetch stream safety", () => {
     expect(r.truncated).toBe(true);
     expect(r.body.length).toBe(100_000);
   });
+  it("caps encoded input even when the decoded cap is much larger", async () => {
+    const r = await safeFetch(`${base}/big`, { maxEncodedBytes: 20_000, maxBytes: 500_000 });
+    expect(r.encodedAcceptedBytes).toBe(20_000);
+    expect(r.encodedTruncated).toBe(true);
+    expect(r.decodedTruncated).toBe(false);
+    expect(r.body.length).toBe(20_000);
+    expect(r.truncated).toBe(true);
+  });
   it("caps decompressed output (gzip bomb)", async () => {
     const r = await safeFetch(`${base}/gz`, { maxBytes: 1_000_000 });
     expect(r.body.length).toBe(1_000_000);
     expect(r.truncated).toBe(true);
+    expect(r.decodedTruncated).toBe(true);
+    expect(r.encodedTruncated).toBe(false);
   });
   it("stops redirect loops", async () => {
     await expect(safeFetch(`${base}/loop`, { maxRedirects: 3 })).rejects.toThrow(/too_many_redirects/);

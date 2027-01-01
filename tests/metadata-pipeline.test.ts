@@ -349,3 +349,15 @@ describe("pdf info strings", () => {
     expect(repairPdfDocUtf8("Plain title")).toBe("Plain title");
   });
 });
+
+describe("bounded transport provenance", () => {
+  it("records separate encoded and decoded caps without inferring a compression ratio from a prefix", async () => {
+    const res = F.response("prefix", { "content-type": "text/plain", "content-encoding": "gzip" });
+    const r = await analyzeResponse({ ...res, truncated: true, encodedBytes: 1024, encodedAcceptedBytes: 100, encodedTruncated: true, decodedTruncated: false }, { sourceType: "url", enrich: false });
+    expect(val(r, 4, "encodedBodyReceivedBytes")).toBe(1024);
+    expect(val(r, 4, "encodedBodyAcceptedBytes")).toBe(100);
+    expect(val(r, 4, "encodedBodyTruncated")).toBe(true);
+    expect(val(r, 4, "decodedBodyTruncated")).toBe(false);
+    expect(val(r, 4, "compressionRatio")).toBeUndefined();
+  });
+});
