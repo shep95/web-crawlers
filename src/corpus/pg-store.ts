@@ -1,3 +1,4 @@
+import { assertSnapshotLease, type SnapshotLeaseFence } from "./snapshot-lease.js";
 import pg from "pg";
 import { withLeaseTransaction } from "./lease-transaction.js";
 import { pgTsQuery } from "./query-terms.js";
@@ -609,10 +610,14 @@ export class PgCorpus implements Corpus {
     return (await this.q(`SELECT * FROM observations WHERE snapshot_id = $1 ORDER BY category, id`, [snapshotId])).rows.map(rowToField);
   }
 
-  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean; leaseFence?: SnapshotLeaseFence }): Promise<number> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+      if (opts.leaseFence) {
+        const claim = await client.query<{ state: string; attempts: number; lease_until: string | number | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [resourceId]);
+        assertSnapshotLease(resourceId, claim.rows[0], opts.leaseFence);
+      }
       const snap = await client.query<{ id: string }>(
         `INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
         [resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null],

@@ -1,3 +1,4 @@
+import type { SnapshotLeaseFence } from "./snapshot-lease.js";
 import type { CategoryCoverage, MetadataField, QualityReport, Relationship, ResourceRecord } from "../metadata/types.js";
 import type { LifecycleState } from "./lifecycle.js";
 import type { ResourceFacets } from "./facets.js";
@@ -178,7 +179,7 @@ export interface Corpus {
   // evidence
   latestSnapshot(resourceId: number): Promise<{ id: number; content_hash: string | null; fetched_at: string } | undefined>;
   observationsFor(snapshotId: number): Promise<MetadataField[]>;
-  saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number>;
+  saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean; leaseFence?: SnapshotLeaseFence }): Promise<number>;
   linkDuplicates(resourceId: number, contentHash: string): Promise<number | null>;
   snapshotRecord(snapshotId: number): Promise<StoredRecord | null>;
   snapshots(resourceId: number): Promise<SnapshotRow[]>;

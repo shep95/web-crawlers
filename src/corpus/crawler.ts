@@ -1,3 +1,4 @@
+import { LostLeaseError } from "./snapshot-lease.js";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import pino from "pino";
@@ -264,6 +265,7 @@ export class AutonomousCrawler extends EventEmitter {
     const pattern = patternKey(row.url.split("#")[0]);
     const iso = () => new Date(this.deps.now()).toISOString();
     const lc = new Progress(store, row.id, row.lifecycle ?? "leased");
+    const leaseFence = { attempt: row.attempts, now: () => this.deps.now() };
     // Scheduling state while a retry is pending: revisits stay searchable with their last good snapshot.
     const resting: ResourceState = row.duplicate_of || row.indexed_at ? "indexed" : revisit ? "unavailable" : "queued";
     try {
@@ -356,7 +358,7 @@ export class AutonomousCrawler extends EventEmitter {
         await addCrawlerObservations(record, row, { revisit, changedFields: wasAvailable ? [`4.httpStatus`] : null, prevFetchedAt: prev?.fetched_at ?? null, dupOf: null, store, crawlerId: this.id, pattern });
         redactRecord(record);
         record.categories = honestCategories(coverage(record.fields, record.kind, record.processing.extractors, record.httpStatus, record.format?.id), record.fields, record.httpStatus);
-        await store.saveSnapshot(row.id, record, { text: "", changedFields: wasAvailable ? ["4.httpStatus"] : null, index: false });
+        await store.saveSnapshot(row.id, record, { text: "", changedFields: wasAvailable ? ["4.httpStatus"] : null, index: false, leaseFence });
         await store.finish(row.id, "unavailable", now + 7 * DAY, {
           indexed_at: null, title: record.title, description: record.description, content_hash: record.contentHash, etag: res.headers.etag ?? null, last_modified: res.headers["last-modified"] ?? null,
           change_count: row.change_count + (wasAvailable ? 1 : 0), unchanged_count: 0, duplicate_of: null, last_error: `HTTP ${res.status}`, failures: 0, field_count: record.fields.length, validation_issues: null,
@@ -391,7 +393,7 @@ export class AutonomousCrawler extends EventEmitter {
       await lc.to("validated", issues.length ? "issues" : "clean", issues.join(", ") || "no issues");
 
       const index = !dupOf;
-      await store.saveSnapshot(row.id, record, { text: cleanText, changedFields, index });
+      await store.saveSnapshot(row.id, record, { text: cleanText, changedFields, index, leaseFence });
       const changed = Boolean(prev && changedFields);
       await store.finish(row.id, "indexed", now + this.revisitInterval(row.change_count + (changed ? 1 : 0), changed ? 0 : row.unchanged_count + (prev ? 1 : 0)), {
         indexed_at: index ? iso() : null,
@@ -425,6 +427,12 @@ export class AutonomousCrawler extends EventEmitter {
       this.emit("processed", { id: row.id, url: row.url, state: index ? "indexed" : "duplicate", lifecycle: lc.cur });
       });
     } catch (err) {
+      // A rejected snapshot belongs to an obsolete claim. Do not attempt to
+      // settle it, release its host, or change the replacement worker's state.
+      if (err instanceof LostLeaseError) {
+        await store.event(row.id, "stale_snapshot_rejected", err.message).catch(() => undefined);
+        return;
+      }
       const msg = (err as Error).message.slice(0, 300);
       if (RESTING_STATES.has(lc.cur)) {
         // Already settled (e.g. discovery failed after indexing): the resource's own outcome stands.

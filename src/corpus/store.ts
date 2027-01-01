@@ -1,3 +1,4 @@
+import { assertSnapshotLease, type SnapshotLeaseFence } from "./snapshot-lease.js";
 import Database from "better-sqlite3";
 import { isExcludedUrl } from "./host-policy.js";
 import { mkdirSync } from "node:fs";
@@ -403,8 +404,12 @@ export class SqliteCorpus implements Corpus {
     return (this.db.prepare(`SELECT * FROM observations WHERE snapshot_id = ? ORDER BY category, id`).all(snapshotId) as Array<Record<string, unknown>>).map(rowToField);
   }
 
-  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean; leaseFence?: SnapshotLeaseFence }): Promise<number> {
     return this.db.transaction(() => {
+      if (opts.leaseFence) {
+        const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(resourceId) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+        assertSnapshotLease(resourceId, row, opts.leaseFence);
+      }
       const snap = this.db
         .prepare(`INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null);
@@ -421,7 +426,7 @@ export class SqliteCorpus implements Corpus {
       this.db.prepare(`DELETE FROM corpus_fts WHERE rowid = ?`).run(resourceId);
       if (opts.index) this.db.prepare(`INSERT INTO corpus_fts (rowid, title, description, meta, body, url) VALUES (?, ?, ?, ?, ?, ?)`).run(resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT), record.finalUrl);
       return sid;
-    })();
+    }).immediate();
   }
 
   async linkDuplicates(resourceId: number, contentHash: string): Promise<number | null> {
