@@ -1,4 +1,6 @@
 import pg from "pg";
+import { pgTsQuery } from "./query-terms.js";
+export { pgTsQuery } from "./query-terms.js";
 import { isExcludedUrl } from "./host-policy.js";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
@@ -144,10 +146,7 @@ const n = (v: unknown) => (v === null || v === undefined ? (v as null) : Number(
 function toRow(r: Record<string, unknown>): ResourceRow {
   return { ...(r as unknown as ResourceRow), id: Number(r.id), parent_id: n(r.parent_id) as number | null, lease_until: n(r.lease_until) as number | null, due_at: Number(r.due_at), duplicate_of: n(r.duplicate_of) as number | null, priority: Number(r.priority) };
 }
-/** Terms → safe prefix tsquery (letters/digits only). */
-export function pgTsQuery(terms: string[]): string {
-  return terms.map((t) => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")).filter((t) => t.length > 1).map((t) => `${t}:*`).join(" | ");
-}
+
 
 export class PgCorpus implements Corpus {
   readonly backend = "postgres" as const;
