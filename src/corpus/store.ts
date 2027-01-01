@@ -715,7 +715,7 @@ export class SqliteCorpus implements Corpus {
 }
 
 export function toPattern(r: Record<string, unknown>): PatternStat {
-  return { key: String(r.key), host: String(r.host), fetched: Number(r.fetched), indexed: Number(r.indexed), failed: Number(r.failed), fieldsSum: Number(r.fields_sum), catsSum: Number(r.cats_sum), msSum: Number(r.ms_sum) };
+  return { key: String(r.key), host: String(r.host), fetched: Number(r.fetched), indexed: Number(r.indexed), failed: Number(r.failed), fieldsSum: Number(r.fields_sum), catsSum: Number(r.cats_sum), msSum: Number(r.ms_sum), ...(typeof r.last_at === "string" ? { lastAt: r.last_at } : {}) };
 }
 
 /** @deprecated name kept for older imports */

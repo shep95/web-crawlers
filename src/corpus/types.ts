@@ -269,6 +269,8 @@ export interface PatternStat {
   fieldsSum: number;
   catsSum: number;
   msSum: number;
+  /** Time of last recorded pattern outcome; absent for older callers. */
+  lastAt?: string;
 }
 
 /** Specialised crawler roles; each can run as any number of replicas. */

@@ -26,6 +26,7 @@ export function formatCoverage(cov: RotationCoverage, added: number): string {
   return `${cov.source}: queries=${t.queries} items=${t.items} new=${added} tlds=${t.distinctTlds} hosts=${t.distinctHosts}; ${cov.queries.map((q) => `${q.dimension}:${q.value} ${q.mime}→${q.items}${q.error ? "(err)" : ""}`).join("; ")}`;
 }
 import { learnedAdjustment, patternKey } from "./patterns.js";
+import { shadowComparison, shadowValueAdjustment, type ShadowCandidate } from "./value-score.js";
 import type { NestedEntry } from "../metadata/extractors/archive.js";
 
 const log = pino({ name: "crawler" });
@@ -576,6 +577,23 @@ export class AutonomousCrawler extends EventEmitter {
     }
 
     const added = await this.store.enqueue(items, now);
+    // Opt-in shadow comparison after existing gap boosts; never alter actual
+    // discovery selection, queue priority, source rights or rate limits.
+    if (process.env.CRAWL_SHADOW_VALUE_SCORING === "1" && items.length) {
+      try {
+        const candidates = new Map<string, ShadowCandidate>();
+        for (const it of items) {
+          const stat = stats.get(patternKey(it.url));
+          const next = shadowValueAdjustment(stat, now);
+          const candidate = { baseline: it.priority, alternative: it.priority - learnedAdjustment(stat).delta + next.delta, signals: next.signals };
+          const previous = candidates.get(it.url);
+          if (!previous || previous.baseline < candidate.baseline) candidates.set(it.url, candidate);
+        }
+        await this.store.event(row.id, "value_score_shadow", JSON.stringify(shadowComparison([...candidates.values()])));
+      } catch {
+        // Telemetry must not cause a successful crawl to be retried.
+      }
+    }
     const purposes = items.reduce<Record<string, number>>((a, i) => ((a[i.purpose] = (a[i.purpose] ?? 0) + 1), a), {});
     await this.store.event(row.id, "discovered", `${refs.length} references → ${added} new frontier entries ${JSON.stringify(purposes)}${rejected.size ? `; rejected ${JSON.stringify(Object.fromEntries(rejected))}` : ""}`);
     if (pursued.length) await this.store.event(row.id, "gap_pursuit", `missing categories pursued via: ${pursued.join("; ")}`);
