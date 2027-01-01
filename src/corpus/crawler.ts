@@ -97,7 +97,15 @@ export class AutonomousCrawler extends EventEmitter {
     const policy = deps.sources ? partitionSources(deps.sources) : allSourcesWithPolicy();
     this.disabledSources = policy.disabled;
     this.deps = {
-      fetch: deps.fetch ?? ((url, headers) => safeFetch(url, { headers, maxBytes: this.maxBodyBytes, timeoutMs: 30_000 })),
+      fetch: deps.fetch ?? ((url, headers) => safeFetch(url, {
+        headers, maxBytes: this.maxBodyBytes, timeoutMs: 30_000,
+        authorizeRedirect: async (target) => {
+          if (!this.deps.urlPolicy(target).ok) throw new FetchBlockedError("redirect_url_policy", target);
+          const policy = await this.deps.robots(target);
+          if (policy.allowed === false) throw new FetchBlockedError("robots_disallow_redirect", target);
+          return true;
+        },
+      })),
       robots: deps.robots ?? robotsAllows,
       sources: policy.enabled,
       limits: { ...DEFAULT_LIMITS, ...deps.limits },
@@ -421,6 +429,14 @@ export class AutonomousCrawler extends EventEmitter {
       if (RESTING_STATES.has(lc.cur)) {
         // Already settled (e.g. discovery failed after indexing): the resource's own outcome stands.
         await store.event(row.id, "post_processing_error", msg).catch(() => undefined);
+        return;
+      }
+      // Default retrieval checks robots at every redirect destination before the
+      // request. Preserve the restricted lifecycle rather than recording a network failure.
+      if (err instanceof FetchBlockedError && err.reason === "robots_disallow_redirect") {
+        await lc.to("restricted", "robots_disallow_redirect", "robots.txt disallows redirect destination");
+        await store.finish(row.id, "skipped", now + 30 * DAY, { last_error: "robots.txt disallows redirect destination", failures: 0 });
+        await store.event(row.id, "robots_disallowed", "redirect destination");
         return;
       }
       const cls = classifyError(err);

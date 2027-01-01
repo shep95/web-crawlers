@@ -15,6 +15,8 @@ export interface SafeFetchOptions {
   maxBytes?: number;
   maxRedirects?: number;
   followRedirects?: boolean;
+  /** Optional policy gate evaluated for each redirect destination before any request to it. */
+  authorizeRedirect?: (targetUrl: string, previousUrl: string, signal: AbortSignal) => boolean | Promise<boolean>;
   userAgent?: string;
   accept?: string;
   headers?: Record<string, string>;
@@ -191,6 +193,15 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const check = __testing.allowLoopback && /^http:\/\/127\.0\.0\.1:/.test(current) ? ({ ok: true, url: new URL(current) } as const) : checkUrl(current);
     if (!check.ok) throw new FetchBlockedError(check.reason, current);
+    // Apply per-path policy before contacting the redirected resource, including
+    // same-origin redirects. Robots-file retrieval itself does not set this gate
+    // (which avoids recursive robots lookups).
+    signal.throwIfAborted();
+    if (hop > 0 && opts.authorizeRedirect) {
+      const allowed = await opts.authorizeRedirect(check.url.toString(), redirects[hop - 1].url, signal);
+      signal.throwIfAborted();
+      if (!allowed) throw new FetchBlockedError("redirect_policy_disallowed", current);
+    }
     const res = await request(check.url, {
       method: opts.method ?? "GET",
       dispatcher: disp,

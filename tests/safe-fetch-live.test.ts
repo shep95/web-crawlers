@@ -9,8 +9,11 @@ import { __testing, safeFetch } from "../src/net/safe-fetch.js";
 // that crashed the first Railway deploy via an unhandled 'error' on a destroyed body.
 let server: Server;
 let base = "";
+let blockedHits = 0;
 beforeAll(async () => {
   server = createServer((req, res) => {
+    if (req.url === "/rblock") return res.writeHead(302, { location: "/blocked" }), res.end();
+    if (req.url === "/blocked") { blockedHits++; return res.writeHead(200).end("must not fetch"); }
     if (req.url === "/r1") return res.writeHead(302, { location: "/r2" }), res.end("x".repeat(50_000));
     if (req.url === "/r2") return res.writeHead(301, { location: "/final" }), res.end();
     if (req.url === "/final") return res.writeHead(200, { "content-type": "text/plain" }), res.end("ok");
@@ -69,4 +72,28 @@ describe('manual redirect observation',()=>{
   const r=await safeFetch(`${base}/r1`,{followRedirects:false,maxRedirects:0});
   expect(r.status).toBe(302);expect(r.headers.location).toBe('/r2');expect(r.redirects).toEqual([]);expect(r.finalUrl).toBe(`${base}/r1`);
  });
+});
+
+describe("redirect destination authorization", () => {
+  it("checks every redirect path before issuing the request, even on the same host", async () => {
+    const visited: string[] = [];
+    const res = await safeFetch(`${base}/r1`, { authorizeRedirect: async (target, previous) => {
+      expect(new URL(previous).origin).toBe(base);
+      visited.push(new URL(target).pathname);
+      return true;
+    } });
+    expect(res.status).toBe(200);
+    expect(visited).toEqual(["/r2", "/final"]);
+  });
+  it("never contacts denied redirect destinations", async () => {
+    const before = blockedHits;
+    await expect(safeFetch(`${base}/rblock`, {
+      authorizeRedirect: async (target) => new URL(target).pathname !== "/blocked",
+    })).rejects.toThrow(/redirect_policy_disallowed/);
+    expect(blockedHits).toBe(before);
+  });
+  it("does not invoke the callback when redirects are not followed", async () => {
+    const res = await safeFetch(`${base}/rblock`, { followRedirects: false, authorizeRedirect: () => { throw new Error("unexpected"); } });
+    expect(res.status).toBe(302);
+  });
 });

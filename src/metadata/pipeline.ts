@@ -106,8 +106,16 @@ export async function analyzeUrl(rawUrl: string, opts: AnalyzeOptions = {}): Pro
     }
     let response: SafeResponse;
     try {
-      response = await safeFetch(url, { maxBytes: opts.maxBytes ?? MAX_BYTES, timeoutMs: opts.timeoutMs ?? 25_000, signal: opts.signal });
+      response = await safeFetch(url, {
+        maxBytes: opts.maxBytes ?? MAX_BYTES, timeoutMs: opts.timeoutMs ?? 25_000, signal: opts.signal,
+        authorizeRedirect: async (target) => {
+          const policy = await robotsAllows(target);
+          if (policy.allowed === false) throw new AnalysisError("ROBOTS_DISALLOWED", "robots.txt disallows the redirect destination", 451);
+          return true;
+        },
+      });
     } catch (err) {
+      if (err instanceof AnalysisError) throw err;
       if (err instanceof FetchBlockedError) throw new AnalysisError("EGRESS_BLOCKED", err.message, 403);
       const cause = (err as { cause?: { code?: string } }).cause?.code ?? (err as NodeJS.ErrnoException).code;
       if (cause === "EGRESS_BLOCKED") throw new AnalysisError("EGRESS_BLOCKED", (err as Error).message, 403);
