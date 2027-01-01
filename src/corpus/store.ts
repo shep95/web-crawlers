@@ -286,7 +286,7 @@ export class SqliteCorpus implements Corpus {
         out.push({ ...p, state: "leased", lease_until: now + leaseMs, attempts: p.attempts + 1, lifecycle: "leased", lifecycle_at: ts, lifecycle_reason: reason, previous_state: p.state } as ResourceRow);
       }
       return out;
-    })();
+    }).immediate();
   }
 
   async touchHost(host: string, delayMs: number, now: number): Promise<void> {

@@ -1,4 +1,5 @@
 import pg from "pg";
+import { withLeaseTransaction } from "./lease-transaction.js";
 import { pgTsQuery } from "./query-terms.js";
 export { pgTsQuery } from "./query-terms.js";
 import { isExcludedUrl } from "./host-policy.js";
@@ -410,25 +411,47 @@ export class PgCorpus implements Corpus {
       const host = c.host as string;
       if (tried.has(host)) continue;
       tried.add(host);
-      // Atomic host claim: exactly one worker (in any replica) wins this host.
-      const claim = await this.q(`UPDATE hosts SET leased_until = $2 WHERE host = $1 AND leased_until <= $3 RETURNING host`, [host, now + leaseMs, now]);
-      if (!claim.rowCount) continue;
-      const ts = new Date().toISOString();
-      const got = await this.q(
-        `WITH prev AS (SELECT id, state AS previous_state, ${LIFECYCLE_EXPR} AS prev_lc FROM resources WHERE id = $1 FOR UPDATE)
-         UPDATE resources r SET state='leased', lease_until=$2, attempts=r.attempts+1, lifecycle='leased', lifecycle_at=$3,
-           lifecycle_reason = CASE WHEN prev.previous_state = 'queued' THEN 'new' ELSE 'revisit' END
-         FROM prev WHERE r.id = prev.id AND r.state IN ('queued','indexed','unavailable')
-           AND prev.prev_lc IN (${(["discovered", "scheduled", "indexed", "superseded", "restricted", "skipped", "unavailable", "failed_retryable", "permanently_failed"] as const).filter((s) => canTransition(s, "leased")).map((s) => `'${s}'`).join(",")})
-         RETURNING r.*, prev.previous_state, prev.prev_lc`,
-        [c.id, now + leaseMs, ts],
-      );
-      if (got.rowCount) await this.q(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason) VALUES ($1, $2, $3, 'leased', $4)`, [c.id, ts, got.rows[0].prev_lc, got.rows[0].lifecycle_reason]);
-      if (!got.rowCount) {
-        await this.q(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host]);
-        continue;
+      // Host and resource acquisition plus the audit record must succeed atomically.
+      // Recheck candidate eligibility and politeness inside the transaction: selection
+      // was optimistic and another worker may have changed either row.
+      try {
+        const client = await this.pool.connect();
+        try {
+          const leased = await withLeaseTransaction(client, async () => {
+            const claim = await client.query(
+              `UPDATE hosts h SET leased_until = $2
+               WHERE h.host = $1 AND h.leased_until <= $3 AND h.next_allowed_at <= $3
+                 AND NOT EXISTS (SELECT 1 FROM resources active WHERE active.host = h.host
+                   AND active.state = 'leased' AND active.lease_until > $3)
+               RETURNING h.host`, [host, now + leaseMs, now],
+            );
+            if (!claim.rowCount) return null;
+            const ts = new Date().toISOString();
+            const got = await client.query(
+              `WITH prev AS (SELECT id, state AS previous_state, ${LIFECYCLE_EXPR} AS prev_lc FROM resources WHERE id = $1 FOR UPDATE)
+               UPDATE resources r SET state='leased', lease_until=$2, attempts=r.attempts+1, lifecycle='leased', lifecycle_at=$3,
+                 lifecycle_reason = CASE WHEN prev.previous_state = 'queued' THEN 'new' ELSE 'revisit' END
+               FROM prev WHERE r.id = prev.id AND r.host = $5 AND r.due_at <= $4
+                 AND r.state IN ${profile === "refresh" ? "('indexed','unavailable')" : "('queued','indexed','unavailable')"}
+                 AND prev.prev_lc IN (${(["discovered", "scheduled", "indexed", "superseded", "restricted", "skipped", "unavailable", "failed_retryable", "permanently_failed"] as const).filter((s) => canTransition(s, "leased")).map((s) => `'${s}'`).join(",")})
+               RETURNING r.*, prev.previous_state, prev.prev_lc`,
+              [c.id, now + leaseMs, ts, now, host],
+            );
+            if (!got.rowCount) return null; // rolls back provisional host claim
+            await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason) VALUES ($1, $2, $3, 'leased', $4)`, [c.id, ts, got.rows[0].prev_lc, got.rows[0].lifecycle_reason]);
+            return toRow(got.rows[0]);
+          });
+          if (leased) picked.push(leased);
+        } finally {
+          client.release();
+        }
+      } catch (err) {
+        // Do not strand earlier successful claims in this batch when a later
+        // candidate fails. If none succeeded, let the caller handle the failure.
+        if (!picked.length) throw err;
+        await this.event(null, "lease_batch_partial", String((err as Error).message ?? err).slice(0, 300)).catch(() => undefined);
+        break;
       }
-      picked.push(toRow(got.rows[0]));
     }
     return picked;
   }
