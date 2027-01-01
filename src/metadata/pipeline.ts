@@ -1,3 +1,4 @@
+import { extractionGate, guardedShared } from "./extraction-gate.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import * as cheerio from "cheerio";
@@ -171,15 +172,6 @@ export async function analyzeUpload(body: Buffer, meta: { filename?: string | nu
   });
 }
 
-async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([p, new Promise<T>((_, rej) => (timer = setTimeout(() => rej(new Error(`${label} timed out after ${ms}ms`)), ms)))]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /** Core: run every applicable extractor over a fetched (or uploaded) response. */
 export async function analyzeResponse(
   response: SafeResponse,
@@ -197,16 +189,19 @@ export async function analyzeResponse(
   let domCache: Promise<cheerio.CheerioAPI> | null = null;
   let ldCache: Promise<Record<string, unknown>[]> | null = null;
   const shared = new Map<string, unknown>();
+  let analysisOpen = true;
   const text = () => (textCache ??= decodeBody(response.body, response.headers["content-type"] ?? null).then((d) => {
-    shared.set("charset", d.charset);
+    if (analysisOpen) shared.set("charset", d.charset);
     return d.text;
   }));
   const dom = () => (domCache ??= text().then((t) => cheerio.load(t.slice(0, MAX_PARSE_CHARS), { xml: kind === "xml" || kind === "feed" ? { xmlMode: true, decodeEntities: true } : false })));
   const jsonLd = () => (ldCache ??= dom().then(($) => {
     const blocks = $('script[type="application/ld+json" i]').map((_, el) => $(el).text()).get().slice(0, 30);
     const parsed = parseJsonLdBlocks(blocks);
-    shared.set("jsonld.contexts", parsed.contexts);
-    shared.set("jsonld.errors", parsed.errors);
+    if (analysisOpen) {
+      shared.set("jsonld.contexts", parsed.contexts);
+      shared.set("jsonld.errors", parsed.errors);
+    }
     return parsed.nodes;
   }));
 
@@ -218,25 +213,36 @@ export async function analyzeResponse(
 
   const exec = async (ex: Extractor) => {
     const tag = `${ex.id}@${ex.version}`;
-    const ctx: ExtractionContext = {
-      ...input,
-      observedAt,
-      text,
-      dom,
-      jsonLd,
-      shared,
-      fields: () => collector.fields,
-      add: (category, field, value, o) => collector.add(tag, category, field, value, o),
-      relate: (type, target, evidence, method, status) => collector.relate(type, target, evidence, method, status),
-    };
     const t0 = Date.now();
-    const before = collector.fields.length;
+    let count = 0;
     try {
-      await withTimeout(ex.run(ctx, tag), ex.timeoutMs, tag);
-      runs.push({ id: tag, ms: Date.now() - t0, fields: collector.fields.length - before });
+      const gate = extractionGate(ex.timeoutMs, tag);
+      const writable = () => analysisOpen && gate.writable();
+      const ctx: ExtractionContext = {
+        ...input,
+        observedAt,
+        signal: gate.signal,
+        text,
+        dom,
+        jsonLd,
+        shared: guardedShared(shared, writable),
+        fields: () => collector.fields.slice(),
+        add: (category, field, value, o) => {
+          if (!writable()) return;
+          const before = collector.fields.length;
+          collector.add(tag, category, field, value, o);
+          count += collector.fields.length - before;
+        },
+        relate: (type, target, evidence, method, status) => {
+          if (writable()) collector.relate(type, target, evidence, method, status);
+        },
+      };
+      await gate.run(() => ex.run(ctx, tag));
+      runs.push({ id: tag, ms: Date.now() - t0, fields: count });
     } catch (err) {
-      // Isolation: one malformed resource or failing source never aborts the whole record.
-      runs.push({ id: tag, ms: Date.now() - t0, fields: collector.fields.length - before, error: String((err as Error | undefined)?.message ?? err ?? "unknown error").slice(0, 300) });
+      // Prefix evidence already observed is retained; the closed gate prevents
+      // detached async continuations from altering fields, links or shared state.
+      runs.push({ id: tag, ms: Date.now() - t0, fields: count, error: String((err as Error | undefined)?.message ?? err ?? "unknown error").slice(0, 300) });
     }
   };
   // HTML first (it populates shared plain text used by privacy/retention), then the rest in parallel.
@@ -246,6 +252,7 @@ export async function analyzeResponse(
   await Promise.all(local.filter((e) => e !== html).map(exec));
   await Promise.all(applicable.filter((e) => e.phase === "enrich").map(exec));
 
+  analysisOpen = false;
   opts.onShared?.(shared);
   const charset = shared.get("charset") as string | undefined;
   if (charset) collector.add(`pipeline@${PIPELINE_VERSION}`, C.technical, "decodedCharset", charset, { status: "observed", method: "charset detection" });

@@ -7,7 +7,7 @@ import type { FormatDetection } from "./formats.js";
 /** Everything an extractor may read. Extractors never fetch except via `ctx.fetchAux`. */
 export interface ExtractionInput {
   url: string;
-  response: Pick<SafeResponse, "status" | "headers" | "body" | "truncated" | "finalUrl" | "requestedUrl" | "redirects" | "remoteAddress" | "timings" | "encodedBytes" | "egress">;
+  response: Pick<SafeResponse, "status" | "headers" | "body" | "truncated" | "finalUrl" | "requestedUrl" | "redirects" | "remoteAddress" | "timings" | "encodedBytes" | "encodedAcceptedBytes" | "encodedTruncated" | "decodedTruncated" | "egress">;
   kind: ResourceKind;
   sniffedType: string;
   /** Signature-first format detection (formats.ts). */
@@ -21,6 +21,8 @@ export interface ExtractionInput {
 
 export interface ExtractionContext extends ExtractionInput {
   observedAt: string;
+  /** Soft deadline signal; cooperative extractors may cancel outstanding work. */
+  signal?: AbortSignal;
   text(): Promise<string>;
   /** Parsed DOM for HTML/XML kinds (lazy, cached). */
   dom(): Promise<CheerioAPI>;
