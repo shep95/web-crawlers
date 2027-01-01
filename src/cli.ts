@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from "commander";
+import { runBw } from "./bw.js";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { loadConfig } from "./core/config.js";
@@ -384,6 +385,16 @@ security
     const stack = buildSecurityStack(config);
     const report = stack.vitalGuard.getVitalsReport();
     console.log(JSON.stringify(report, null, 2));
+  });
+
+program
+  .command("bw")
+  .description("Bluetooth and Wi-Fi crawler (passive, needs Python 3.10+; see bw/README.md)")
+  .argument("[args...]")
+  .allowUnknownOption()
+  .helpOption(false)
+  .action(async () => {
+    process.exitCode = await runBw(process.argv.slice(process.argv.indexOf("bw") + 1));
   });
 
 program.parseAsync(process.argv).catch((err) => {

@@ -1,0 +1,782 @@
+[
+{
+"id": 1,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Wireless discovery — Wi-Fi, BLE, Bluetooth Classic, adapter detection"
+},
+{
+"id": 2,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Protocol intelligence — frame decoding, advertisements, service metadata"
+},
+{
+"id": 3,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Metadata expansion — radio, protocol, timing and provenance fields"
+},
+{
+"id": 4,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Temporal intelligence — observation history, snapshots and changes"
+},
+{
+"id": 5,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Relational intelligence — network topology and evidence graphs"
+},
+{
+"id": 6,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Signal intelligence — RSSI, noise, channels and interference"
+},
+{
+"id": 7,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Pattern intelligence — multi-layer anomaly and behavioral analysis"
+},
+{
+"id": 8,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Predictive intelligence — congestion, degradation and forecasting"
+},
+{
+"id": 9,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Spatial intelligence — calibrated coverage and propagation models"
+},
+{
+"id": 10,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Data infrastructure — storage, indexing, retention and replay"
+},
+{
+"id": 11,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Automation — scan scheduling, queues, retries and recovery"
+},
+{
+"id": 12,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Security and privacy — authorization, encryption and minimization"
+},
+{
+"id": 13,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Radio expansion — Zigbee, Thread, Matter and SDR adapters"
+},
+{
+"id": 14,
+"category": "Wireless Discovery And Core Intelligence",
+"title": "Validation — compatibility, fixtures, benchmarks and regression tests"
+},
+{
+"id": 15,
+"category": "Advanced Wireless Intelligence",
+"title": "Radio fingerprint classification for protocol and capability families"
+},
+{
+"id": 16,
+"category": "Advanced Wireless Intelligence",
+"title": "Environmental baseline learning"
+},
+{
+"id": 17,
+"category": "Advanced Wireless Intelligence",
+"title": "Interference source analysis"
+},
+{
+"id": 18,
+"category": "Advanced Wireless Intelligence",
+"title": "Wireless event correlation"
+},
+{
+"id": 19,
+"category": "Advanced Wireless Intelligence",
+"title": "Topology reconstruction"
+},
+{
+"id": 20,
+"category": "Advanced Wireless Intelligence",
+"title": "Causal diagnostics"
+},
+{
+"id": 21,
+"category": "Advanced Wireless Intelligence",
+"title": "Multi-sensor observation fusion"
+},
+{
+"id": 22,
+"category": "Advanced Wireless Intelligence",
+"title": "Uncertainty intelligence"
+},
+{
+"id": 23,
+"category": "Advanced Wireless Intelligence",
+"title": "Configuration and environmental change detection"
+},
+{
+"id": 24,
+"category": "Advanced Wireless Intelligence",
+"title": "Adaptive resource control"
+},
+{
+"id": 25,
+"category": "Advanced Wireless Intelligence",
+"title": "Protocol evolution intelligence"
+},
+{
+"id": 26,
+"category": "Advanced Wireless Intelligence",
+"title": "Knowledge graph construction"
+},
+{
+"id": 27,
+"category": "Advanced Wireless Intelligence",
+"title": "Counterfactual wireless simulation"
+},
+{
+"id": 28,
+"category": "Advanced Wireless Intelligence",
+"title": "Self-auditing predictive models"
+},
+{
+"id": 29,
+"category": "Advanced Wireless Intelligence",
+"title": "Privacy-preserving aggregation"
+},
+{
+"id": 30,
+"category": "Advanced Wireless Intelligence",
+"title": "Backend integration and structured exports"
+},
+{
+"id": 31,
+"category": "Historical And Temporal Intelligence",
+"title": "Radio-environment snapshot archive"
+},
+{
+"id": 32,
+"category": "Historical And Temporal Intelligence",
+"title": "Historical infrastructure state reconstruction"
+},
+{
+"id": 33,
+"category": "Historical And Temporal Intelligence",
+"title": "Observation, event and valid-time separation"
+},
+{
+"id": 34,
+"category": "Historical And Temporal Intelligence",
+"title": "Configuration and capability evolution tracking"
+},
+{
+"id": 35,
+"category": "Historical And Temporal Intelligence",
+"title": "Historical anomaly comparison"
+},
+{
+"id": 36,
+"category": "Historical And Temporal Intelligence",
+"title": "Temporal relationship and revision lineage"
+},
+{
+"id": 37,
+"category": "Historical And Temporal Intelligence",
+"title": "Long-term environmental baseline modeling"
+},
+{
+"id": 38,
+"category": "Deep Metadata Intelligence",
+"title": "Extensible wireless metadata taxonomy"
+},
+{
+"id": 39,
+"category": "Deep Metadata Intelligence",
+"title": "Nested information-element extraction"
+},
+{
+"id": 40,
+"category": "Deep Metadata Intelligence",
+"title": "Bluetooth advertisement field decomposition"
+},
+{
+"id": 41,
+"category": "Deep Metadata Intelligence",
+"title": "Raw-to-derived metadata lineage"
+},
+{
+"id": 42,
+"category": "Deep Metadata Intelligence",
+"title": "Metadata-about-metadata quality tracking"
+},
+{
+"id": 43,
+"category": "Deep Metadata Intelligence",
+"title": "Protocol-specific field compatibility registry"
+},
+{
+"id": 44,
+"category": "Deep Metadata Intelligence",
+"title": "Missingness and unsupported-field classification"
+},
+{
+"id": 45,
+"category": "Recursive Discovery And Relationships",
+"title": "Recursive permitted metadata enrichment"
+},
+{
+"id": 46,
+"category": "Recursive Discovery And Relationships",
+"title": "Authorized service-discovery adapter"
+},
+{
+"id": 47,
+"category": "Recursive Discovery And Relationships",
+"title": "Cross-protocol environmental correlation"
+},
+{
+"id": 48,
+"category": "Recursive Discovery And Relationships",
+"title": "Typed infrastructure relationship graph"
+},
+{
+"id": 49,
+"category": "Recursive Discovery And Relationships",
+"title": "Contradictory observation reconciliation"
+},
+{
+"id": 50,
+"category": "Recursive Discovery And Relationships",
+"title": "Dependency and failure-propagation modeling"
+},
+{
+"id": 51,
+"category": "Recursive Discovery And Relationships",
+"title": "Bounded discovery frontier and stopping rules"
+},
+{
+"id": 52,
+"category": "Scientific And Predictive Intelligence",
+"title": "Multi-scale signal-pattern decomposition"
+},
+{
+"id": 53,
+"category": "Scientific And Predictive Intelligence",
+"title": "Environmental regime-change detection"
+},
+{
+"id": 54,
+"category": "Scientific And Predictive Intelligence",
+"title": "Interference hypothesis generation"
+},
+{
+"id": 55,
+"category": "Scientific And Predictive Intelligence",
+"title": "Causal alternative testing"
+},
+{
+"id": 56,
+"category": "Scientific And Predictive Intelligence",
+"title": "Uncertainty-aware coverage inference"
+},
+{
+"id": 57,
+"category": "Scientific And Predictive Intelligence",
+"title": "Counterfactual channel-planning simulation"
+},
+{
+"id": 58,
+"category": "Scientific And Predictive Intelligence",
+"title": "Prediction backtesting and drift detection"
+},
+{
+"id": 59,
+"category": "Autonomous Backend Optimization",
+"title": "Information-gain scan scheduling"
+},
+{
+"id": 60,
+"category": "Autonomous Backend Optimization",
+"title": "Adaptive radio duty-cycle optimization"
+},
+{
+"id": 61,
+"category": "Autonomous Backend Optimization",
+"title": "Observation prioritization and sampling-bias controls"
+},
+{
+"id": 62,
+"category": "Autonomous Backend Optimization",
+"title": "Distributed sensor clock reconciliation"
+},
+{
+"id": 63,
+"category": "Autonomous Backend Optimization",
+"title": "Event deduplication and compression"
+},
+{
+"id": 64,
+"category": "Autonomous Backend Optimization",
+"title": "Automatic parser regression testing"
+},
+{
+"id": 65,
+"category": "Autonomous Backend Optimization",
+"title": "Fault isolation and recovery orchestration"
+},
+{
+"id": 66,
+"category": "Privacy, Verification And Integration",
+"title": "Privacy-preserving environmental signatures"
+},
+{
+"id": 67,
+"category": "Privacy, Verification And Integration",
+"title": "Authorized asset identity registry"
+},
+{
+"id": 68,
+"category": "Privacy, Verification And Integration",
+"title": "Evidence confidence and contradiction ledger"
+},
+{
+"id": 69,
+"category": "Privacy, Verification And Integration",
+"title": "Retention and access-control enforcement"
+},
+{
+"id": 70,
+"category": "Privacy, Verification And Integration",
+"title": "Machine-readable intelligence query language"
+},
+{
+"id": 71,
+"category": "Privacy, Verification And Integration",
+"title": "Reproducible experimental benchmark suite"
+},
+{
+"id": 72,
+"category": "Privacy, Verification And Integration",
+"title": "Cross-engine verification and completion gates"
+},
+{
+"id": 73,
+"category": "Information Leakage Discovery",
+"title": "Wireless information-exposure taxonomy"
+},
+{
+"id": 74,
+"category": "Information Leakage Discovery",
+"title": "Bluetooth advertisement privacy audit"
+},
+{
+"id": 75,
+"category": "Information Leakage Discovery",
+"title": "Wi-Fi management-frame exposure audit"
+},
+{
+"id": 76,
+"category": "Information Leakage Discovery",
+"title": "Stable-field detection in authorized fixtures"
+},
+{
+"id": 77,
+"category": "Information Leakage Discovery",
+"title": "Device-capability disclosure inventory"
+},
+{
+"id": 78,
+"category": "Information Leakage Discovery",
+"title": "Unknown metadata field classification"
+},
+{
+"id": 79,
+"category": "Side-Channel Risk Intelligence",
+"title": "Timing-pattern leakage assessment"
+},
+{
+"id": 80,
+"category": "Side-Channel Risk Intelligence",
+"title": "Signal-strength privacy risk analysis"
+},
+{
+"id": 81,
+"category": "Side-Channel Risk Intelligence",
+"title": "Protocol-behavior correlation assessment"
+},
+{
+"id": 82,
+"category": "Side-Channel Risk Intelligence",
+"title": "Authorized paired-device relationship audit"
+},
+{
+"id": 83,
+"category": "Side-Channel Risk Intelligence",
+"title": "Address-randomization effectiveness testing"
+},
+{
+"id": 84,
+"category": "Side-Channel Risk Intelligence",
+"title": "Side-channel uncertainty quantification"
+},
+{
+"id": 85,
+"category": "Historical Leakage Intelligence",
+"title": "Leakage evolution timeline"
+},
+{
+"id": 86,
+"category": "Historical Leakage Intelligence",
+"title": "Firmware-version exposure comparison"
+},
+{
+"id": 87,
+"category": "Historical Leakage Intelligence",
+"title": "Historical privacy regression detection"
+},
+{
+"id": 88,
+"category": "Historical Leakage Intelligence",
+"title": "Recurring leakage-pattern clustering"
+},
+{
+"id": 89,
+"category": "Historical Leakage Intelligence",
+"title": "Privacy-risk trend forecasting"
+},
+{
+"id": 90,
+"category": "Historical Leakage Intelligence",
+"title": "Mitigation effectiveness history"
+},
+{
+"id": 91,
+"category": "Cross-Protocol Leakage Intelligence",
+"title": "Bluetooth Classic and BLE privacy comparison"
+},
+{
+"id": 92,
+"category": "Cross-Protocol Leakage Intelligence",
+"title": "Wi-Fi and Bluetooth exposure correlation"
+},
+{
+"id": 93,
+"category": "Cross-Protocol Leakage Intelligence",
+"title": "Authorized IoT metadata exposure inventory"
+},
+{
+"id": 94,
+"category": "Cross-Protocol Leakage Intelligence",
+"title": "Cross-protocol configuration inconsistency detection"
+},
+{
+"id": 95,
+"category": "Cross-Protocol Leakage Intelligence",
+"title": "Shared infrastructure leakage analysis"
+},
+{
+"id": 96,
+"category": "Cross-Protocol Leakage Intelligence",
+"title": "Multi-radio privacy posture scoring"
+},
+{
+"id": 97,
+"category": "Defensive Research Laboratory",
+"title": "Synthetic wireless leakage dataset generator"
+},
+{
+"id": 98,
+"category": "Defensive Research Laboratory",
+"title": "Enrolled-device controlled test harness"
+},
+{
+"id": 99,
+"category": "Defensive Research Laboratory",
+"title": "Randomized-identifier privacy benchmark"
+},
+{
+"id": 100,
+"category": "Defensive Research Laboratory",
+"title": "Mitigation and configuration recommendation engine"
+},
+{
+"id": 101,
+"category": "Defensive Research Laboratory",
+"title": "Privacy-preserving aggregation experiments"
+},
+{
+"id": 102,
+"category": "Defensive Research Laboratory",
+"title": "Independent reproducibility validation"
+},
+{
+"id": 103,
+"category": "Leakage Automation And Governance",
+"title": "Leakage detection rules engine"
+},
+{
+"id": 104,
+"category": "Leakage Automation And Governance",
+"title": "Evidence-backed risk classification"
+},
+{
+"id": 105,
+"category": "Leakage Automation And Governance",
+"title": "Vulnerability-to-asset correlation for owned systems"
+},
+{
+"id": 106,
+"category": "Leakage Automation And Governance",
+"title": "Privacy exposure alert stream"
+},
+{
+"id": 107,
+"category": "Leakage Automation And Governance",
+"title": "Automatic mitigation verification"
+},
+{
+"id": 108,
+"category": "Leakage Automation And Governance",
+"title": "Audit-ready structured intelligence reports"
+},
+{
+"id": 109,
+"category": "Metadata Foundations",
+"title": "Canonical metadata schema"
+},
+{
+"id": 110,
+"category": "Metadata Foundations",
+"title": "Metadata namespace registry"
+},
+{
+"id": 111,
+"category": "Metadata Foundations",
+"title": "Field-type and unit registry"
+},
+{
+"id": 112,
+"category": "Metadata Foundations",
+"title": "Protocol-version compatibility"
+},
+{
+"id": 113,
+"category": "Metadata Foundations",
+"title": "Metadata provenance graph"
+},
+{
+"id": 114,
+"category": "Metadata Foundations",
+"title": "Unknown-field preservation"
+},
+{
+"id": 115,
+"category": "Metadata Foundations",
+"title": "Schema migration engine"
+},
+{
+"id": 116,
+"category": "Metadata Foundations",
+"title": "Metadata quality scoring"
+},
+{
+"id": 117,
+"category": "Wi-Fi Metadata Extraction",
+"title": "Radiotap and capture metadata parser"
+},
+{
+"id": 118,
+"category": "Wi-Fi Metadata Extraction",
+"title": "802.11 frame-control parser"
+},
+{
+"id": 119,
+"category": "Wi-Fi Metadata Extraction",
+"title": "Management information-element registry"
+},
+{
+"id": 120,
+"category": "Wi-Fi Metadata Extraction",
+"title": "HT/VHT/HE/EHT capability parser"
+},
+{
+"id": 121,
+"category": "Wi-Fi Metadata Extraction",
+"title": "Security-capability parser"
+},
+{
+"id": 122,
+"category": "Wi-Fi Metadata Extraction",
+"title": "Multi-link metadata support"
+},
+{
+"id": 123,
+"category": "Wi-Fi Metadata Extraction",
+"title": "Authorized link telemetry integration"
+},
+{
+"id": 124,
+"category": "Wi-Fi Metadata Extraction",
+"title": "Wi-Fi parser conformance tests"
+},
+{
+"id": 125,
+"category": "Bluetooth Metadata Extraction",
+"title": "BLE AD-type registry"
+},
+{
+"id": 126,
+"category": "Bluetooth Metadata Extraction",
+"title": "Extended advertising parser"
+},
+{
+"id": 127,
+"category": "Bluetooth Metadata Extraction",
+"title": "Periodic advertising parser"
+},
+{
+"id": 128,
+"category": "Bluetooth Metadata Extraction",
+"title": "Scan-response normalization"
+},
+{
+"id": 129,
+"category": "Bluetooth Metadata Extraction",
+"title": "Manufacturer-data plugin interface"
+},
+{
+"id": 130,
+"category": "Bluetooth Metadata Extraction",
+"title": "Bluetooth Classic EIR parser"
+},
+{
+"id": 131,
+"category": "Bluetooth Metadata Extraction",
+"title": "Authorized GATT metadata adapter"
+},
+{
+"id": 132,
+"category": "Bluetooth Metadata Extraction",
+"title": "Bluetooth parser conformance tests"
+},
+{
+"id": 133,
+"category": "Radio Signal Metadata",
+"title": "SigMF ingestion adapter"
+},
+{
+"id": 134,
+"category": "Radio Signal Metadata",
+"title": "SDR capture provenance"
+},
+{
+"id": 135,
+"category": "Radio Signal Metadata",
+"title": "Receiver calibration registry"
+},
+{
+"id": 136,
+"category": "Radio Signal Metadata",
+"title": "Spectral feature extraction"
+},
+{
+"id": 137,
+"category": "Radio Signal Metadata",
+"title": "Signal-quality uncertainty model"
+},
+{
+"id": 138,
+"category": "Radio Signal Metadata",
+"title": "RF occupancy aggregation"
+},
+{
+"id": 139,
+"category": "Radio Signal Metadata",
+"title": "Modulation-family research adapter"
+},
+{
+"id": 140,
+"category": "Radio Signal Metadata",
+"title": "SDR metadata compatibility tests"
+},
+{
+"id": 141,
+"category": "Recursive Metadata Intelligence",
+"title": "Metadata tree expansion engine"
+},
+{
+"id": 142,
+"category": "Recursive Metadata Intelligence",
+"title": "Cross-protocol field ontology"
+},
+{
+"id": 143,
+"category": "Recursive Metadata Intelligence",
+"title": "Temporal field-change tracking"
+},
+{
+"id": 144,
+"category": "Recursive Metadata Intelligence",
+"title": "Metadata contradiction detection"
+},
+{
+"id": 145,
+"category": "Recursive Metadata Intelligence",
+"title": "Evidence-backed relationship derivation"
+},
+{
+"id": 146,
+"category": "Recursive Metadata Intelligence",
+"title": "Privacy exposure classification"
+},
+{
+"id": 147,
+"category": "Recursive Metadata Intelligence",
+"title": "Adaptive metadata enrichment"
+},
+{
+"id": 148,
+"category": "Recursive Metadata Intelligence",
+"title": "Derived-feature version tracking"
+},
+{
+"id": 149,
+"category": "Operations And Verification",
+"title": "Hardware capability negotiation"
+},
+{
+"id": 150,
+"category": "Operations And Verification",
+"title": "Capture permission enforcement"
+},
+{
+"id": 151,
+"category": "Operations And Verification",
+"title": "Field-level retention policy"
+},
+{
+"id": 152,
+"category": "Operations And Verification",
+"title": "Structured metadata query API"
+},
+{
+"id": 153,
+"category": "Operations And Verification",
+"title": "Streaming event schema"
+},
+{
+"id": 154,
+"category": "Operations And Verification",
+"title": "Corpus-based parser fuzz testing"
+},
+{
+"id": 155,
+"category": "Operations And Verification",
+"title": "Benchmark and resource profiling"
+},
+{
+"id": 156,
+"category": "Operations And Verification",
+"title": "End-to-end evidence validation"
+}
+]

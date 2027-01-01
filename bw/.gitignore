@@ -1,0 +1,5 @@
+scope.json
+results.txt
+env/
+*.db
+__pycache__/

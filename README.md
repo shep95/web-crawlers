@@ -14,6 +14,11 @@
 
 ---
 
+## Two crawlers
+
+- **web**: the autonomous web crawler described below.
+- **bw**: a passive Bluetooth and Wi-Fi crawler for the machine it runs on, in [`bw/`](bw/README.md). Run it with `omnispider bw`.
+
 ## The idea in one scenario
 
 Nobody is typing anything. The crawlers discover a public research site through a sitemap. They don't stop at its listing page: they retrieve the **report** (title, author, creation date, producing software, pages, citations, licence), the **photographs** (camera, exposure, capture time, dimensions, credits, GPS rounded to ~1 km), the **video** (duration, resolution, codec, frame rate, subtitle tracks), and the **dataset** (columns, types, units, geographic and temporal coverage computed from the data, missing values, duplicates). Then they follow the **methodology**, **licence** and **revision** records and link them back to the dataset with the right scope.
