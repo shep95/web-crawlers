@@ -1,3 +1,5 @@
+import { credentialBearingUrl } from "../text/url-privacy.js";
+import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
 import { renewalDeadline } from "./lease-renewal.js";
 import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence, type HostLeaseFence } from "./snapshot-lease.js";
 import pg from "pg";
@@ -340,7 +342,7 @@ export class PgCorpus implements Corpus {
   }
 
   async enqueue(items: FrontierItem[], now = Date.now()): Promise<number> {
-    items = items.filter((i) => !isExcludedUrl(i.url));
+    items = items.filter((i) => !isExcludedUrl(i.url) && !credentialBearingUrl(i.url)).map(i => ({ ...i, ...(i.anchor ? { anchor: redactDiagnostic(i.anchor).text } : {}) }));
     if (!items.length) return 0;
     const ts = new Date(now).toISOString();
     const uniq = [...new Map(items.map((i) => [i.url, i])).values()];
@@ -571,7 +573,7 @@ export class PgCorpus implements Corpus {
       const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
       await client.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map(k => (final as Record<string, unknown>)[k])]);
       if (publication) await this.writeFacets(id, publication.facets, publication.at, false, client);
-      if (completion) await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES ($1,$2,$3,$4,$5,$6)`, [id, ts, completion.from, completion.to, completion.reason, completion.detail?.slice(0, 500).replace(/\u0000/g, "") ?? null]);
+      if (completion) await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES ($1,$2,$3,$4,$5,$6)`, [id, ts, completion.from, completion.to, completion.reason, (completion.detail == null ? null : redactDiagnostic(completion.detail).text.slice(0, 500))?.replace(/\u0000/g, "") ?? null]);
       if (host && row && row.host === host.host) await client.query(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host.host]);
       await client.query("COMMIT");
     } catch (err) {
@@ -594,7 +596,7 @@ export class PgCorpus implements Corpus {
          INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
          SELECT upd.id, $4, s.from_state, s.to_state, $5, $6 FROM upd, json_to_recordset($7::json) AS s(from_state text, to_state text, ord int) ORDER BY s.ord
          RETURNING id`,
-        [id, from, to, ts, reason, detail?.slice(0, 500).replace(/\u0000/g, "") ?? null, JSON.stringify(steps.map((s, i) => ({ from_state: i ? steps[i - 1] : from, to_state: s, ord: i }))), ...keys.map((k) => (patch as Record<string, unknown>)[k])],
+        [id, from, to, ts, reason, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500))?.replace(/\u0000/g, "") ?? null, JSON.stringify(steps.map((s, i) => ({ from_state: i ? steps[i - 1] : from, to_state: s, ord: i }))), ...keys.map((k) => (patch as Record<string, unknown>)[k])],
       );
       if (!r.rowCount) {
         const cur = (await executor.query<{ lc: string }>(`SELECT ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1`, [id])).rows[0];
@@ -735,6 +737,7 @@ export class PgCorpus implements Corpus {
 
   /** Does not acquire or commit a transaction; callers own the locked connection. */
   private async writeSnapshot(client: pg.PoolClient, resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+    record = redactValue({ ...record, relationships: record.relationships.filter(r => !credentialBearingUrl(r.target)) }).value;
     const snap = await client.query<{ id: string }>(
       `INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
       [resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null],
@@ -763,7 +766,7 @@ export class PgCorpus implements Corpus {
       await client.query(
         `INSERT INTO corpus_docs (resource_id, title, description, meta, body, url) VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (resource_id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, meta = EXCLUDED.meta, body = EXCLUDED.body, url = EXCLUDED.url`,
-        [resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT).replace(/\u0000/g, ""), record.finalUrl],
+        [resourceId, redactDiagnostic(redactSecrets(record.title ?? "").text).text, redactDiagnostic(redactSecrets(record.description ?? "").text).text, redactDiagnostic(redactSecrets(metaText(record)).text).text, redactForIndex(opts.text, TEXT_EXCERPT).replace(/\u0000/g, ""), record.finalUrl],
       );
       await client.query(`UPDATE corpus_docs SET rank_tsv = ${RANK_TSV} WHERE resource_id = $1`, [resourceId]);
       await client.query(`INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM corpus_docs WHERE resource_id = $1 ON CONFLICT (resource_id) DO UPDATE SET tsv = EXCLUDED.tsv`, [resourceId]);
@@ -780,7 +783,7 @@ export class PgCorpus implements Corpus {
   }
 
   async event(resourceId: number | null, type: string, detail?: string): Promise<void> {
-    await this.q(`INSERT INTO events (ts, resource_id, type, detail) VALUES ($1, $2, $3, $4)`, [new Date().toISOString(), resourceId, type, detail?.slice(0, 500).replace(/\u0000/g, "") ?? null]);
+    await this.q(`INSERT INTO events (ts, resource_id, type, detail) VALUES ($1, $2, $3, $4)`, [new Date().toISOString(), resourceId, type, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500))?.replace(/\u0000/g, "") ?? null]);
   }
 
   async eventsFor(resourceId: number, limit = 50) {
@@ -799,7 +802,7 @@ export class PgCorpus implements Corpus {
 
   async recordSourceRun(id: string, count: number, error: string | null, now: number): Promise<void> {
     await this.q(`INSERT INTO sources (id, last_run_at, last_count, last_error, runs) VALUES ($1,$2,$3,$4,1)
-      ON CONFLICT (id) DO UPDATE SET last_run_at = EXCLUDED.last_run_at, last_count = EXCLUDED.last_count, last_error = EXCLUDED.last_error, runs = sources.runs + 1`, [id, now, count, error]);
+      ON CONFLICT (id) DO UPDATE SET last_run_at = EXCLUDED.last_run_at, last_count = EXCLUDED.last_count, last_error = EXCLUDED.last_error, runs = sources.runs + 1`, [id, now, count, error == null ? null : redactDiagnostic(error).text]);
   }
 
   async stats() {

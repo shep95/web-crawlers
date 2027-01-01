@@ -1,3 +1,5 @@
+import { credentialBearingUrl } from "../text/url-privacy.js";
+import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
 import { renewalDeadline } from "./lease-renewal.js";
 import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence, type HostLeaseFence } from "./snapshot-lease.js";
 import Database from "better-sqlite3";
@@ -215,7 +217,7 @@ export class SqliteCorpus implements Corpus {
   }
 
   async enqueue(items: FrontierItem[], now = Date.now()): Promise<number> {
-    items = items.filter((i) => !isExcludedUrl(i.url));
+    items = items.filter((i) => !isExcludedUrl(i.url) && !credentialBearingUrl(i.url)).map(i => ({ ...i, ...(i.anchor ? { anchor: redactDiagnostic(i.anchor).text } : {}) }));
     const insert = this.db.prepare(`INSERT INTO resources (url, url_hash, host, state, priority, depth, via, purpose, parent_id, due_at, discovered_at, lifecycle, lifecycle_at, lifecycle_reason)
       VALUES (@url, @hash, @host, 'queued', @priority, @depth, @via, @purpose, @parentId, @due, @ts, 'discovered', @ts, @via)
       ON CONFLICT(url) DO UPDATE SET priority = MAX(priority, excluded.priority) WHERE state = 'queued'`);
@@ -365,7 +367,7 @@ export class SqliteCorpus implements Corpus {
       const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
       this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...final, id });
       if (publication) this.writeFacetsInTransaction(id, publication.facets, publication.at, false);
-      if (completion) this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES (?, ?, ?, ?, ?, ?)`).run(id, ts, completion.from, completion.to, completion.reason, completion.detail?.slice(0, 500) ?? null);
+      if (completion) this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES (?, ?, ?, ?, ?, ?)`).run(id, ts, completion.from, completion.to, completion.reason, (completion.detail == null ? null : redactDiagnostic(completion.detail).text.slice(0, 500)) ?? null);
     }).immediate();
   }
 
@@ -388,7 +390,7 @@ export class SqliteCorpus implements Corpus {
       const ins = this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES (?, ?, ?, ?, ?, ?)`);
       let prev: string = from;
       for (const s of steps) {
-        ins.run(id, ts, prev, s, reason, detail?.slice(0, 500) ?? null);
+        ins.run(id, ts, prev, s, reason, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500)) ?? null);
         prev = s;
       }
     }).immediate();
@@ -469,6 +471,7 @@ export class SqliteCorpus implements Corpus {
 
   /** All snapshot writes participate in the surrounding write transaction. */
   private writeSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): number {
+    record = redactValue({ ...record, relationships: record.relationships.filter(r => !credentialBearingUrl(r.target)) }).value;
     const snap = this.db
       .prepare(`INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null);
@@ -483,7 +486,7 @@ export class SqliteCorpus implements Corpus {
     for (const o of old) this.db.prepare(`DELETE FROM snapshots WHERE id = ?`).run(o.id);
     this.db.prepare(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = ?) WHERE id = ?`).run(resourceId, resourceId);
     this.db.prepare(`DELETE FROM corpus_fts WHERE rowid = ?`).run(resourceId);
-    if (opts.index) this.db.prepare(`INSERT INTO corpus_fts (rowid, title, description, meta, body, url) VALUES (?, ?, ?, ?, ?, ?)`).run(resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT), record.finalUrl);
+    if (opts.index) this.db.prepare(`INSERT INTO corpus_fts (rowid, title, description, meta, body, url) VALUES (?, ?, ?, ?, ?, ?)`).run(resourceId, redactDiagnostic(redactSecrets(record.title ?? "").text).text, redactDiagnostic(redactSecrets(record.description ?? "").text).text, redactDiagnostic(redactSecrets(metaText(record)).text).text, redactForIndex(opts.text, TEXT_EXCERPT), record.finalUrl);
     return sid;
   }
 
@@ -493,7 +496,7 @@ export class SqliteCorpus implements Corpus {
   }
 
   async event(resourceId: number | null, type: string, detail?: string): Promise<void> {
-    this.db.prepare(`INSERT INTO events (ts, resource_id, type, detail) VALUES (?, ?, ?, ?)`).run(new Date().toISOString(), resourceId, type, detail?.slice(0, 500) ?? null);
+    this.db.prepare(`INSERT INTO events (ts, resource_id, type, detail) VALUES (?, ?, ?, ?)`).run(new Date().toISOString(), resourceId, type, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500)) ?? null);
   }
 
   async eventsFor(resourceId: number, limit = 50) {
@@ -512,7 +515,7 @@ export class SqliteCorpus implements Corpus {
 
   async recordSourceRun(id: string, count: number, error: string | null, now: number): Promise<void> {
     this.db.prepare(`INSERT INTO sources (id, last_run_at, last_count, last_error, runs) VALUES (?, ?, ?, ?, 1)
-      ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, last_count = excluded.last_count, last_error = excluded.last_error, runs = runs + 1`).run(id, now, count, error);
+      ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, last_count = excluded.last_count, last_error = excluded.last_error, runs = runs + 1`).run(id, now, count, error == null ? null : redactDiagnostic(error).text);
   }
 
   async stats() {

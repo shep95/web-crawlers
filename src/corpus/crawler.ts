@@ -1,3 +1,4 @@
+import { credentialBearingUrl } from "../text/url-privacy.js";
 import { CRAWL_LEASE_MS } from "./lease-renewal.js";
 import { startLeaseHeartbeat } from "./lease-heartbeat.js";
 import { LostLeaseError, type SnapshotLeaseFence } from "./snapshot-lease.js";
@@ -117,7 +118,7 @@ export class AutonomousCrawler extends EventEmitter {
       enrich: deps.enrich ?? process.env.CRAWL_ENRICH !== "off",
       tickMs: deps.tickMs ?? 500,
       now: deps.now ?? Date.now,
-      urlPolicy: deps.urlPolicy ?? checkUrl,
+      urlPolicy: url => credentialBearingUrl(url) ? { ok: false, reason: "credential_url" } : (deps.urlPolicy ?? checkUrl)(url),
       profile,
       renderer: deps.renderer ?? null,
       name: deps.name ?? `${profile}-${randomBytes(3).toString("hex")}`,
@@ -281,6 +282,10 @@ export class AutonomousCrawler extends EventEmitter {
     // Scheduling state while a retry is pending: revisits stay searchable with their last good snapshot.
     const resting: ResourceState = row.duplicate_of || row.indexed_at ? "indexed" : revisit ? "unavailable" : "queued";
     try {
+      if (credentialBearingUrl(row.url)) {
+        await finish("skipped", now + 30 * DAY, { last_error: "credential-bearing URL withheld", failures: 0 }, "restricted", "credential_url", "credential-bearing URL withheld without retrieval");
+        return;
+      }
       const rb = await this.deps.robots(row.url).catch((err) => {
         if (err instanceof FetchBlockedError) throw err;
         return { allowed: null, crawlDelay: null, sitemaps: [] as string[] };
@@ -305,6 +310,7 @@ export class AutonomousCrawler extends EventEmitter {
       await renew();
       let res = await this.deps.fetch(row.url, conditional);
       await renew();
+      if (credentialBearingUrl(res.finalUrl)) throw new FetchBlockedError("credential_url", redactSecrets(res.finalUrl).text);
       if (res.body.length > this.maxBodyBytes) throw new Error("retrieval exceeded reserved decoded-body cap");
       return await withBodyBudget(res.body.length, async () => {
       const transport = `HTTP ${res.status}, ${res.body.length} bytes${res.truncated ? " (truncated at byte cap)" : ""}${res.redirects.length ? `, ${res.redirects.length} redirect(s)` : ""}`;
@@ -446,7 +452,7 @@ export class AutonomousCrawler extends EventEmitter {
         await store.event(row.id, "stale_claim_rejected", err.message).catch(() => undefined);
         return;
       }
-      const msg = (err as Error).message.slice(0, 300);
+      const msg = redactSecrets((err as Error).message).text.slice(0, 300);
       if (RESTING_STATES.has(lc.cur)) {
         // Already settled (e.g. discovery failed after indexing): the resource's own outcome stands.
         await store.event(row.id, "post_processing_error", msg).catch(() => undefined);
@@ -639,6 +645,10 @@ function redactRecord(record: ResourceRecord, text = ""): string {
       f.masked = true;
       merge(v.counts);
     }
+    if (f.original) {
+      const original = redactSecrets(f.original);
+      if (original.total) { f.original = original.text; f.masked = true; merge(original.counts); }
+    }
     if (f.evidence) {
       const e = redactSecrets(f.evidence);
       if (e.total) {
@@ -648,13 +658,27 @@ function redactRecord(record: ResourceRecord, text = ""): string {
       }
     }
   }
-  if (record.title) record.title = redactSecrets(record.title).text;
-  if (record.description) record.description = redactSecrets(record.description).text;
+  for (const key of ["title", "description", "requestedUrl", "finalUrl", "canonicalUrl"] as const) {
+    const value = record[key];
+    if (value) { const clean = redactSecrets(value); record[key] = clean.text; merge(clean.counts); }
+  }
+  record.relationships = record.relationships.flatMap(rel => {
+    if (credentialBearingUrl(rel.target)) { merge({ credential_url: 1 }); return []; }
+    const clean = redactValue(rel);
+    merge(clean.counts);
+    return [clean.value];
+  });
+  for (const key of ["quality", "processing", "robots"] as const) {
+    const clean = redactValue(record[key]);
+    // Keep the typed property assignments explicit (the properties have different shapes).
+    Object.assign(record, { [key]: clean.value });
+    merge(clean.counts);
+  }
   const t = redactSecrets(text);
   merge(t.counts);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   record.fields.push({
-    ...crawlerField(record, C.privacy, "credentialLikeStrings", { total, byType: counts }, "credential pattern detection (values withheld)", "credential-like strings are redacted before storage and never searchable; counts only"),
+    ...crawlerField(record, C.privacy, "credentialLikeStrings", { total, byType: counts }, "credential pattern detection (values withheld)", "credential-like strings and bounded-structure redaction markers are withheld before storage; counts only"),
     masked: true,
   });
   return t.text;
