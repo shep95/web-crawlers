@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import type { MetadataField, ResourceRecord } from "../metadata/types.js";
 import { LIFECYCLE_COLUMNS, coverageRows, metaText, recordBlob, rowToField, toPattern, valueText } from "./store.js";
-import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FinishLifecycle, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
+import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FinishLifecycle, type SnapshotPublication, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
 import { IllegalTransitionError, LEGACY_LIFECYCLE_SQL, LEGACY_REASON_SQL, LIFECYCLE_EXPR, assertTransition, canTransition, type LifecycleState } from "./lifecycle.js";
 import { facetsFromSnapshots, type ResourceFacets } from "./facets.js";
 import { PG_DIALECT, collectCoverage, type CoverageRaw } from "./coverage.js";
@@ -513,8 +513,9 @@ export class PgCorpus implements Corpus {
     await this.q(`UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle): Promise<void> {
-    if (completion && !fence) throw new Error("terminal lifecycle requires a claim fence");
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void> {
+    if ((completion || publication) && !fence) throw new Error("terminal lifecycle/publication requires a claim fence");
+    if (publication && !completion) throw new Error("publication requires terminal lifecycle");
     const final = { ...patch, state, due_at: dueAt, lease_until: null };
     const ts = new Date().toISOString();
     if (completion) {
@@ -531,8 +532,10 @@ export class PgCorpus implements Corpus {
         if (!host || !row || row.host !== host.host || Number(row.lease_until) !== Number(host.leased_until)) throw new LostLeaseError(id);
       }
       if (completion && row?.lc !== completion.from) throw new IllegalTransitionError(row?.lc ?? null, completion.to, id, "terminal lifecycle changed");
+      if (publication) await this.writeSnapshot(client, id, publication.record, publication);
       const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
       await client.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map(k => (final as Record<string, unknown>)[k])]);
+      if (publication) await this.writeFacets(id, publication.facets, publication.at, false, client);
       if (completion) await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES ($1,$2,$3,$4,$5,$6)`, [id, ts, completion.from, completion.to, completion.reason, completion.detail?.slice(0, 500).replace(/\u0000/g, "") ?? null]);
       if (host && row && row.host === host.host) await client.query(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host.host]);
       await client.query("COMMIT");
@@ -590,9 +593,9 @@ export class PgCorpus implements Corpus {
     await this.writeFacets(resourceId, facets, at, false);
   }
 
-  private async writeFacets(resourceId: number, facets: ResourceFacets, at: string, onlyIfUnmeasured: boolean): Promise<void> {
+  private async writeFacets(resourceId: number, facets: ResourceFacets, at: string, onlyIfUnmeasured: boolean, executor: pg.Pool | pg.PoolClient = this.pool): Promise<void> {
     const rows = coverageRows(facets).map((c) => ({ c: c.category, s: c.state, f: c.fields, o: c.byStatus.observed, sd: c.byStatus.source_declared, co: c.byStatus.corroborated, i: c.byStatus.inferred, ct: c.byStatus.contradicted, x: c.byStatus.extraction_failed }));
-    await this.q(
+    await executor.query(
       `WITH upd AS (UPDATE resources SET language = $2, published_at = $3, categories_observed = $4, mime = COALESCE($5, mime), facets_at = $6 WHERE id = $1${onlyIfUnmeasured ? " AND facets_at IS NULL" : ""} RETURNING id)
        INSERT INTO resource_coverage (resource_id, category, state, fields, observed, source_declared, corroborated, inferred, contradicted, extraction_failed)
        SELECT upd.id, x.c, x.s, x.f, x.o, x.sd, x.co, x.i, x.ct, x.x FROM upd, json_to_recordset($7::json) AS x(c smallint, s text, f int, o int, sd int, co int, i int, ct int, x int)
@@ -601,7 +604,7 @@ export class PgCorpus implements Corpus {
       [resourceId, facets.language, facets.published_at, facets.categories_observed, facets.mime, at, JSON.stringify(rows)],
     );
     // Categories that dropped out (now not_applicable / no fields) since the previous round.
-    if (!onlyIfUnmeasured) await this.q(`DELETE FROM resource_coverage WHERE resource_id = $1 AND NOT (category = ANY($2::smallint[]))`, [resourceId, rows.map((r) => r.c)]);
+    if (!onlyIfUnmeasured) await executor.query(`DELETE FROM resource_coverage WHERE resource_id = $1 AND NOT (category = ANY($2::smallint[]))`, [resourceId, rows.map((r) => r.c)]);
   }
 
   async coverageRaw(now: number): Promise<CoverageRaw> {
@@ -684,42 +687,7 @@ export class PgCorpus implements Corpus {
         const claim = await client.query<{ state: string; attempts: number; lease_until: string | number | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [resourceId]);
         assertSnapshotLease(resourceId, claim.rows[0], opts.leaseFence);
       }
-      const snap = await client.query<{ id: string }>(
-        `INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
-        [resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null],
-      );
-      const sid = Number(snap.rows[0].id);
-      if (record.fields.length) {
-        await client.query(
-          `INSERT INTO observations (resource_id, snapshot_id, category, field, value_json, value_text, original, status, evidence_type, scope, method, extractor, evidence, sensitivity, masked, observed_at)
-           SELECT $1, $2, x.category, x.field, x.value_json, x.value_text, x.original, x.status, x.evidence_type, x.scope, x.method, x.extractor, x.evidence, x.sensitivity, x.masked, x.observed_at
-           FROM json_to_recordset($3::json) AS x(category smallint, field text, value_json text, value_text text, original text, status text, evidence_type text, scope text, method text, extractor text, evidence text, sensitivity text, masked boolean, observed_at text)`,
-          [resourceId, sid, JSON.stringify(record.fields.map((f) => ({ category: f.category, field: f.field, value_json: JSON.stringify(f.value), value_text: valueText(f.value), original: f.original ?? null, status: f.status, evidence_type: f.evidenceType, scope: f.scope, method: f.method, extractor: f.extractor, evidence: f.evidence ?? null, sensitivity: f.sensitivity ?? null, masked: Boolean(f.masked), observed_at: f.observedAt })))],
-        );
-      }
-      if (record.relationships.length) {
-        await client.query(
-          `INSERT INTO relationships (source_id, target_url, target_id, type, purpose, scope, evidence, method, status, observed_at)
-           SELECT $1, x.target, (SELECT id FROM resources WHERE url = x.target), x.type, NULL, 'resource', x.evidence, x.method, x.status, $2
-           FROM json_to_recordset($3::json) AS x(target text, type text, evidence text, method text, status text)
-           ON CONFLICT (source_id, target_url, type) DO UPDATE SET evidence = EXCLUDED.evidence, observed_at = EXCLUDED.observed_at, target_id = COALESCE(relationships.target_id, EXCLUDED.target_id)`,
-          [resourceId, record.fetchedAt, JSON.stringify(record.relationships.map((r) => ({ target: r.target, type: r.type, evidence: r.evidence, method: r.method, status: r.status })))],
-        );
-      }
-      await client.query(`DELETE FROM snapshots WHERE resource_id = $1 AND id NOT IN (SELECT id FROM snapshots WHERE resource_id = $1 ORDER BY id DESC LIMIT $2)`, [resourceId, SYSTEM_RETENTION.snapshotsPerResource]);
-      await client.query(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = $1) WHERE id = $1`, [resourceId]);
-      if (opts.index) {
-        await client.query(
-          `INSERT INTO corpus_docs (resource_id, title, description, meta, body, url) VALUES ($1,$2,$3,$4,$5,$6)
-           ON CONFLICT (resource_id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, meta = EXCLUDED.meta, body = EXCLUDED.body, url = EXCLUDED.url`,
-          [resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT).replace(/\u0000/g, ""), record.finalUrl],
-        );
-        await client.query(`UPDATE corpus_docs SET rank_tsv = ${RANK_TSV} WHERE resource_id = $1`, [resourceId]);
-        await client.query(`INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM corpus_docs WHERE resource_id = $1 ON CONFLICT (resource_id) DO UPDATE SET tsv = EXCLUDED.tsv`, [resourceId]);
-      } else {
-        await client.query(`DELETE FROM corpus_docs WHERE resource_id = $1`, [resourceId]);
-        await client.query(`DELETE FROM corpus_titles WHERE resource_id = $1`, [resourceId]);
-      }
+      const sid = await this.writeSnapshot(client, resourceId, record, opts);
       await client.query("COMMIT");
       return sid;
     } catch (err) {
@@ -728,6 +696,47 @@ export class PgCorpus implements Corpus {
     } finally {
       client.release();
     }
+  }
+
+  /** Does not acquire or commit a transaction; callers own the locked connection. */
+  private async writeSnapshot(client: pg.PoolClient, resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+    const snap = await client.query<{ id: string }>(
+      `INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+      [resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null],
+    );
+    const sid = Number(snap.rows[0].id);
+    if (record.fields.length) {
+      await client.query(
+        `INSERT INTO observations (resource_id, snapshot_id, category, field, value_json, value_text, original, status, evidence_type, scope, method, extractor, evidence, sensitivity, masked, observed_at)
+         SELECT $1, $2, x.category, x.field, x.value_json, x.value_text, x.original, x.status, x.evidence_type, x.scope, x.method, x.extractor, x.evidence, x.sensitivity, x.masked, x.observed_at
+         FROM json_to_recordset($3::json) AS x(category smallint, field text, value_json text, value_text text, original text, status text, evidence_type text, scope text, method text, extractor text, evidence text, sensitivity text, masked boolean, observed_at text)`,
+        [resourceId, sid, JSON.stringify(record.fields.map((f) => ({ category: f.category, field: f.field, value_json: JSON.stringify(f.value), value_text: valueText(f.value), original: f.original ?? null, status: f.status, evidence_type: f.evidenceType, scope: f.scope, method: f.method, extractor: f.extractor, evidence: f.evidence ?? null, sensitivity: f.sensitivity ?? null, masked: Boolean(f.masked), observed_at: f.observedAt })))],
+      );
+    }
+    if (record.relationships.length) {
+      await client.query(
+        `INSERT INTO relationships (source_id, target_url, target_id, type, purpose, scope, evidence, method, status, observed_at)
+         SELECT $1, x.target, (SELECT id FROM resources WHERE url = x.target), x.type, NULL, 'resource', x.evidence, x.method, x.status, $2
+         FROM json_to_recordset($3::json) AS x(target text, type text, evidence text, method text, status text)
+         ON CONFLICT (source_id, target_url, type) DO UPDATE SET evidence = EXCLUDED.evidence, observed_at = EXCLUDED.observed_at, target_id = COALESCE(relationships.target_id, EXCLUDED.target_id)`,
+        [resourceId, record.fetchedAt, JSON.stringify(record.relationships.map((r) => ({ target: r.target, type: r.type, evidence: r.evidence, method: r.method, status: r.status })))],
+      );
+    }
+    await client.query(`DELETE FROM snapshots WHERE resource_id = $1 AND id NOT IN (SELECT id FROM snapshots WHERE resource_id = $1 ORDER BY id DESC LIMIT $2)`, [resourceId, SYSTEM_RETENTION.snapshotsPerResource]);
+    await client.query(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = $1) WHERE id = $1`, [resourceId]);
+    if (opts.index) {
+      await client.query(
+        `INSERT INTO corpus_docs (resource_id, title, description, meta, body, url) VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (resource_id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, meta = EXCLUDED.meta, body = EXCLUDED.body, url = EXCLUDED.url`,
+        [resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT).replace(/\u0000/g, ""), record.finalUrl],
+      );
+      await client.query(`UPDATE corpus_docs SET rank_tsv = ${RANK_TSV} WHERE resource_id = $1`, [resourceId]);
+      await client.query(`INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM corpus_docs WHERE resource_id = $1 ON CONFLICT (resource_id) DO UPDATE SET tsv = EXCLUDED.tsv`, [resourceId]);
+    } else {
+      await client.query(`DELETE FROM corpus_docs WHERE resource_id = $1`, [resourceId]);
+      await client.query(`DELETE FROM corpus_titles WHERE resource_id = $1`, [resourceId]);
+    }
+    return sid;
   }
 
   async linkDuplicates(resourceId: number, contentHash: string): Promise<number | null> {

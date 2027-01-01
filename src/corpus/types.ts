@@ -35,7 +35,17 @@ export interface FrontierItem {
   scope?: string | null;
 }
 
-/** Optional terminal lifecycle record committed with fenced scheduling finalization. */
+/** Snapshot and derived coverage committed with fenced scheduling finalization. */
+export interface SnapshotPublication {
+  record: ResourceRecord;
+  text: string;
+  changedFields?: string[] | null;
+  index: boolean;
+  facets: ResourceFacets;
+  at: string;
+}
+
+/** Terminal lifecycle record committed with fenced scheduling finalization. */
 export interface FinishLifecycle {
   from: LifecycleState;
   to: LifecycleState;
@@ -184,7 +194,7 @@ export interface Corpus {
   byUrl(url: string): Promise<ResourceRow | undefined>;
   setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void>;
   /** Final state for this processing round; releases the host lease. */
-  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence, completion?: FinishLifecycle): Promise<void>;
+  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void>;
 
   // evidence
   latestSnapshot(resourceId: number): Promise<{ id: number; content_hash: string | null; fetched_at: string } | undefined>;

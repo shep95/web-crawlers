@@ -12,7 +12,7 @@ import { collectReferences, classifyReference, DEFAULT_LIMITS, type CrawlLimits,
 import { admitWork, crawlMaxBytes, reserveFetchCapacity, withBodyBudget } from "./memory-guard.js";
 import { allSourcesWithPolicy, partitionSources, type DisabledSource, type DiscoverySource } from "./bootstrap.js";
 import { SOURCE_FAMILIES, type RotationCoverage } from "./rotation.js";
-import { SYSTEM_RETENTION, type Corpus, type CrawlerProfile, type FrontierItem, type ResourceRow, type ResourceState } from "./types.js";
+import { SYSTEM_RETENTION, type Corpus, type CrawlerProfile, type SnapshotPublication, type FrontierItem, type ResourceRow, type ResourceState } from "./types.js";
 import { RESTING_STATES, RETRY_POLICY, classifyError, classifyHttp, lifecycleFromLegacy, retryAfterMs, type LifecycleState } from "./lifecycle.js";
 import { facetsOf, honestCategories, validateRecord } from "./facets.js";
 import { redactSecrets, redactValue } from "./redact.js";
@@ -267,8 +267,8 @@ export class AutonomousCrawler extends EventEmitter {
     const iso = () => new Date(this.deps.now()).toISOString();
     const leaseFence = { attempt: row.attempts, now: () => this.deps.now() };
     const lc = new Progress(store, row.id, row.lifecycle ?? "leased", leaseFence);
-    const finish = async (state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">>, to: LifecycleState, reason: string | null, detail: string | null = null) => {
-      await store.finish(row.id, state, dueAt, patch, leaseFence, { from: lc.cur, to, reason, detail });
+    const finish = async (state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">>, to: LifecycleState, reason: string | null, detail: string | null = null, publication?: SnapshotPublication) => {
+      await store.finish(row.id, state, dueAt, patch, leaseFence, { from: lc.cur, to, reason, detail }, publication);
       lc.cur = to;
     };
     let deadline = row.lease_until;
@@ -371,12 +371,10 @@ export class AutonomousCrawler extends EventEmitter {
         redactRecord(record);
         record.categories = honestCategories(coverage(record.fields, record.kind, record.processing.extractors, record.httpStatus, record.format?.id), record.fields, record.httpStatus);
         await renew();
-        await store.saveSnapshot(row.id, record, { text: "", changedFields: wasAvailable ? ["4.httpStatus"] : null, index: false, leaseFence });
         await finish("unavailable", now + 7 * DAY, {
           indexed_at: null, title: record.title, description: record.description, content_hash: record.contentHash, etag: res.headers.etag ?? null, last_modified: res.headers["last-modified"] ?? null,
           change_count: row.change_count + (wasAvailable ? 1 : 0), unchanged_count: 0, duplicate_of: null, last_error: `HTTP ${res.status}`, failures: 0, field_count: record.fields.length, validation_issues: null,
-        }, final, reason, `${transport}; not indexed`);
-        await store.setFacets(row.id, facetsOf(record), iso());
+        }, final, reason, `${transport}; not indexed`, { record, text: "", changedFields: wasAvailable ? ["4.httpStatus"] : null, index: false, facets: facetsOf(record), at: iso() });
         if (wasAvailable) await store.event(row.id, change, `HTTP ${row.http_status} → ${res.status}; removed from the search index`);
         await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: record.fields.length, categories: 0, ms: Date.now() - t0 });
         await store.event(row.id, "not_indexed", `${final} (${reason})`);
@@ -406,7 +404,6 @@ export class AutonomousCrawler extends EventEmitter {
 
       const index = !dupOf;
       await renew();
-      await store.saveSnapshot(row.id, record, { text: cleanText, changedFields, index, leaseFence });
       const changed = Boolean(prev && changedFields);
       await finish("indexed", now + this.revisitInterval(row.change_count + (changed ? 1 : 0), changed ? 0 : row.unchanged_count + (prev ? 1 : 0)), {
         indexed_at: index ? iso() : null,
@@ -422,8 +419,7 @@ export class AutonomousCrawler extends EventEmitter {
         failures: 0,
         field_count: record.fields.length,
         validation_issues: issues.join(","),
-      }, dupOf ? "superseded" : "indexed", dupOf ? `duplicate_of:${dupOf}` : changed ? "content_changed" : restored ? "restored" : revisit ? "revisit" : "first_index", `${record.fields.length} observations`);
-      await store.setFacets(row.id, facetsOf(record), iso());
+      }, dupOf ? "superseded" : "indexed", dupOf ? `duplicate_of:${dupOf}` : changed ? "content_changed" : restored ? "restored" : revisit ? "revisit" : "first_index", `${record.fields.length} observations`, { record, text: cleanText, changedFields, index, facets: facetsOf(record), at: iso() });
       const observedCats = record.categories.filter((c) => c.state === "observed").length;
       await store.recordPattern(pattern, row.host, { indexed: index, failed: false, fields: record.fields.length, categories: observedCats, ms: Date.now() - t0 });
       if (dupOf) await store.event(row.id, "duplicate", `identical bytes to resource #${dupOf}; not indexed separately`);
