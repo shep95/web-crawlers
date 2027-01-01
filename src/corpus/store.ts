@@ -171,12 +171,19 @@ export class SqliteCorpus implements Corpus {
   constructor(readonly path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
-    this.db.exec(SCHEMA);
-    this.db.exec(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
-    const now = Date.now();
-    if (this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('content-text-v1', ?)`).run(now).changes)
-      this.db.prepare(`UPDATE resources SET due_at = ? + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`).run(now);
-    this.migrateLifecycle(now);
+    try {
+      this.db.exec(SCHEMA);
+      this.db.transaction(() => {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
+        const now = Date.now();
+        if (this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('content-text-v1', ?)`).run(now).changes)
+          this.db.prepare(`UPDATE resources SET due_at = ? + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`).run(now);
+        this.migrateLifecycle(now);
+      }).immediate();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
   }
 
   /**
@@ -189,13 +196,14 @@ export class SqliteCorpus implements Corpus {
     for (const [c, def] of LIFECYCLE_COLUMNS) if (!cols.has(c)) this.db.exec(`ALTER TABLE resources ADD COLUMN ${c} ${def}`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_res_lifecycle ON resources(lifecycle)`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_res_facets_pending ON resources(id) WHERE facets_at IS NULL`);
-    if (!this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', ?)`).run(now).changes) return;
+    // The old startup path could commit its marker before the backfill. A new
+    // repair migration checks the actual pending rows regardless of that marker.
+    if (!this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('lifecycle-atomic-v2', ?)`).run(now).changes) return;
     const ts = new Date(now).toISOString();
-    this.db.transaction(() => {
-      this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
+    this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
         SELECT id, ?, 'legacy:' || state, ${LEGACY_LIFECYCLE_SQL}, 'migration:lifecycle-v1', ${LEGACY_REASON_SQL} FROM resources WHERE lifecycle IS NULL`).run(ts);
-      this.db.prepare(`UPDATE resources SET lifecycle = ${LEGACY_LIFECYCLE_SQL}, lifecycle_reason = ${LEGACY_REASON_SQL}, lifecycle_at = COALESCE(indexed_at, retrieved_at, discovered_at) WHERE lifecycle IS NULL`).run();
-    })();
+    this.db.prepare(`UPDATE resources SET lifecycle = ${LEGACY_LIFECYCLE_SQL}, lifecycle_reason = ${LEGACY_REASON_SQL}, lifecycle_at = COALESCE(indexed_at, retrieved_at, discovered_at) WHERE lifecycle IS NULL`).run();
+    this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', ?)`).run(now);
   }
 
   async close(): Promise<void> {

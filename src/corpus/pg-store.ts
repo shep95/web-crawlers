@@ -1,3 +1,4 @@
+import { runMigrationTransaction } from "./migration-transaction.js";
 import { hostBatches, mergeHostStats, type HostStats } from "./host-stats.js";
 import { credentialBearingUrl } from "../text/url-privacy.js";
 import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
@@ -175,38 +176,40 @@ export class PgCorpus implements Corpus {
     const c = new PgCorpus(pool);
     if (opts.migrate !== false) {
       // Advisory lock: concurrent replicas booting together run migrations once.
-      const client = await pool.connect();
       try {
-        await client.query("SELECT pg_advisory_lock(424242)");
-        await client.query(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`);
-        // The schema DDL takes exclusive table locks. Run it only when its text changed (recorded by hash):
-        // a restart then never competes with another replica's writes. When it must run, a deadlock or lock
-        // timeout against another replica's background work is retried instead of failing startup.
-        const schemaId = "schema:" + createHash("sha256").update(SCHEMA).digest("hex").slice(0, 16);
-        const applied = (await client.query(`SELECT 1 FROM data_migrations WHERE id = $1`, [schemaId])).rowCount === 1;
-        if (!applied) {
-          await client.query(`SET lock_timeout = '10s'`);
-          for (let attempt = 1; ; attempt++) {
-            try {
+        const client = await pool.connect();
+        try {
+          await client.query("SELECT pg_advisory_lock(424242)");
+          await client.query(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`);
+          const schemaId = "schema:" + createHash("sha256").update(SCHEMA).digest("hex").slice(0, 16);
+          const applied = (await client.query(`SELECT 1 FROM data_migrations WHERE id = $1`, [schemaId])).rowCount === 1;
+          if (!applied) {
+            // DDL and its marker must become visible together. A failed lock attempt
+            // rolls back before retry, and SET LOCAL cannot leak to a pooled client.
+            await runMigrationTransaction(client, async () => {
+              await client.query(`SET LOCAL lock_timeout = '10s'`);
               await client.query(SCHEMA);
-              break;
-            } catch (err) {
-              const code = (err as { code?: string }).code;
-              if ((code !== "40P01" && code !== "55P03") || attempt >= 8) throw err;
-              await new Promise((resolve) => setTimeout(resolve, 250 * attempt + Math.floor(Math.random() * 250)));
-            }
+              await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [schemaId, Date.now()]);
+            }, { retryLocks: true });
           }
-          await client.query(`RESET lock_timeout`);
-          await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [schemaId, Date.now()]);
+          await runMigrationTransaction(client, async () => {
+            const now = Date.now();
+            const fresh = await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('content-text-v1', $1) ON CONFLICT (id) DO NOTHING RETURNING id`, [now]);
+            if (fresh.rowCount) await client.query(`UPDATE resources SET due_at = $1 + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`, [now]);
+            // This marker denotes lifecycle schema readiness, not completed backfill.
+            await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', $1) ON CONFLICT (id) DO NOTHING`, [now]);
+          }, { retryLocks: true });
+        } finally {
+          // If unlocking fails, destroy this connection rather than return a session
+          // that could still own the advisory lock.
+          let unlockError: Error | undefined;
+          try { await client.query("SELECT pg_advisory_unlock(424242)"); }
+          catch (err) { unlockError = err instanceof Error ? err : new Error(String(err)); }
+          client.release(unlockError);
         }
-        const fresh = await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('content-text-v1', $1) ON CONFLICT (id) DO NOTHING RETURNING id`, [Date.now()]);
-        if (fresh.rowCount) await client.query(`UPDATE resources SET due_at = $1 + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`, [Date.now()]);
-        // "lifecycle-v1": columns are added above; existing rows get their lifecycle from the legacy state in
-        // background batches (backfill), and every query reads COALESCE(lifecycle, <legacy mapping>) meanwhile.
-        await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', $1) ON CONFLICT (id) DO NOTHING`, [Date.now()]);
-      } finally {
-        await client.query("SELECT pg_advisory_unlock(424242)").catch(() => undefined);
-        client.release();
+      } catch (err) {
+        await pool.end().catch(() => undefined);
+        throw err;
       }
     }
     if (opts.migrate !== false) void c.backfillRankVectors().then(() => c.backfillTitles()).then(() => c.backfill()).then(() => c.pruneSnapshotHistory());
