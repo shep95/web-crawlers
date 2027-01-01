@@ -35,6 +35,14 @@ export interface FrontierItem {
   scope?: string | null;
 }
 
+/** Optional terminal lifecycle record committed with fenced scheduling finalization. */
+export interface FinishLifecycle {
+  from: LifecycleState;
+  to: LifecycleState;
+  reason: string | null;
+  detail: string | null;
+}
+
 export interface ResourceRow {
   id: number;
   url: string;
@@ -176,7 +184,7 @@ export interface Corpus {
   byUrl(url: string): Promise<ResourceRow | undefined>;
   setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void>;
   /** Final state for this processing round; releases the host lease. */
-  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void>;
+  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence, completion?: FinishLifecycle): Promise<void>;
 
   // evidence
   latestSnapshot(resourceId: number): Promise<{ id: number; content_hash: string | null; fetched_at: string } | undefined>;
@@ -202,7 +210,7 @@ export interface Corpus {
    * applies it only if the row is still in `from` (compare-and-set), and records each step with a timestamp.
    * Throws IllegalTransitionError otherwise.
    */
-  transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason?: string | null, detail?: string | null, patch?: Partial<Omit<ResourceRow, "id">>): Promise<LifecycleState>;
+  transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason?: string | null, detail?: string | null, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<LifecycleState>;
   transitionsFor(resourceId: number, limit?: number): Promise<TransitionRow[]>;
   /** Store per-round derived facets (language, publication date, category/field-status breakdown). */
   setFacets(resourceId: number, facets: ResourceFacets, at: string): Promise<void>;

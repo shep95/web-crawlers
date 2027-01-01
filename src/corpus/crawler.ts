@@ -1,5 +1,5 @@
 import { CRAWL_LEASE_MS, renewalDue } from "./lease-renewal.js";
-import { LostLeaseError } from "./snapshot-lease.js";
+import { LostLeaseError, type SnapshotLeaseFence } from "./snapshot-lease.js";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import pino from "pino";
@@ -265,9 +265,12 @@ export class AutonomousCrawler extends EventEmitter {
     const revisit = row.snapshot_count > 0;
     const pattern = patternKey(row.url.split("#")[0]);
     const iso = () => new Date(this.deps.now()).toISOString();
-    const lc = new Progress(store, row.id, row.lifecycle ?? "leased");
     const leaseFence = { attempt: row.attempts, now: () => this.deps.now() };
-    const finish = (state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>) => store.finish(row.id, state, dueAt, patch, leaseFence);
+    const lc = new Progress(store, row.id, row.lifecycle ?? "leased", leaseFence);
+    const finish = async (state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">>, to: LifecycleState, reason: string | null, detail: string | null = null) => {
+      await store.finish(row.id, state, dueAt, patch, leaseFence, { from: lc.cur, to, reason, detail });
+      lc.cur = to;
+    };
     let deadline = row.lease_until;
     // Renewal at I/O and extraction boundaries; no detached heartbeat may race finish.
     const renew = async () => {
@@ -282,8 +285,7 @@ export class AutonomousCrawler extends EventEmitter {
       });
       await renew();
       if (rb.allowed === false) {
-        await lc.to("restricted", "robots_disallow", "robots.txt disallows this URL for our user agent; not fetched");
-        await finish("skipped", now + 30 * DAY, { last_error: "robots.txt disallow", failures: 0 });
+        await finish("skipped", now + 30 * DAY, { last_error: "robots.txt disallow", failures: 0 }, "restricted", "robots_disallow", "robots.txt disallows this URL for our user agent; not fetched");
         await store.event(row.id, "robots_disallowed");
         return;
       }
@@ -311,16 +313,14 @@ export class AutonomousCrawler extends EventEmitter {
       if (outcome === "not_modified") {
         await store.hostResult(row.host, true, 304, now);
         const unchanged = row.unchanged_count + 1;
-        await finish("indexed", now + this.revisitInterval(row.change_count, unchanged), { unchanged_count: unchanged, failures: 0 });
-        await lc.to(row.duplicate_of ? "superseded" : "indexed", "not_modified", "conditional request: unchanged since last snapshot");
+        await finish("indexed", now + this.revisitInterval(row.change_count, unchanged), { unchanged_count: unchanged, failures: 0 }, row.duplicate_of ? "superseded" : "indexed", "not_modified", "conditional request: unchanged since last snapshot");
         await store.event(row.id, "not_modified", "conditional request: unchanged since last snapshot");
         return;
       }
       if (new URL(res.finalUrl).origin !== new URL(row.url.split("#")[0]).origin) {
         const rb2 = await this.deps.robots(res.finalUrl).catch(() => ({ allowed: null }));
         if (rb2.allowed === false) {
-          await lc.to("restricted", "robots_disallow_redirect", `redirect target ${res.finalUrl} is disallowed by its robots.txt`);
-          await finish("skipped", now + 30 * DAY, { last_error: `robots.txt disallows redirect target ${res.finalUrl}`, failures: 0 });
+          await finish("skipped", now + 30 * DAY, { last_error: `robots.txt disallows redirect target ${res.finalUrl}`, failures: 0 }, "restricted", "robots_disallow_redirect", `redirect target ${res.finalUrl} is disallowed by its robots.txt`);
           return;
         }
       }
@@ -331,8 +331,7 @@ export class AutonomousCrawler extends EventEmitter {
         const wait = RETRY_POLICY.backoffMs(failures, retryAfterMs(res.headers["retry-after"], now));
         await store.hostResult(row.host, false, res.status, now);
         await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: 0, categories: 0, ms: Date.now() - t0 });
-        await lc.to("failed_retryable", `http_${res.status}`, `attempt ${failures}/${RETRY_POLICY.maxAttempts}; retry in ${Math.round(wait / 60_000)} min`);
-        await finish(resting, now + wait, { failures, last_error: `HTTP ${res.status}` });
+        await finish(resting, now + wait, { failures, last_error: `HTTP ${res.status}` }, "failed_retryable", `http_${res.status}`, `attempt ${failures}/${RETRY_POLICY.maxAttempts}; retry in ${Math.round(wait / 60_000)} min`);
         await store.event(row.id, "retry_scheduled", `HTTP ${res.status}: attempt ${failures}/${RETRY_POLICY.maxAttempts}, next in ${Math.round(wait / 60_000)} min`);
         return;
       }
@@ -376,9 +375,8 @@ export class AutonomousCrawler extends EventEmitter {
         await finish("unavailable", now + 7 * DAY, {
           indexed_at: null, title: record.title, description: record.description, content_hash: record.contentHash, etag: res.headers.etag ?? null, last_modified: res.headers["last-modified"] ?? null,
           change_count: row.change_count + (wasAvailable ? 1 : 0), unchanged_count: 0, duplicate_of: null, last_error: `HTTP ${res.status}`, failures: 0, field_count: record.fields.length, validation_issues: null,
-        });
+        }, final, reason, `${transport}; not indexed`);
         await store.setFacets(row.id, facetsOf(record), iso());
-        await lc.to(final, reason, `${transport}; not indexed`);
         if (wasAvailable) await store.event(row.id, change, `HTTP ${row.http_status} → ${res.status}; removed from the search index`);
         await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: record.fields.length, categories: 0, ms: Date.now() - t0 });
         await store.event(row.id, "not_indexed", `${final} (${reason})`);
@@ -424,9 +422,8 @@ export class AutonomousCrawler extends EventEmitter {
         failures: 0,
         field_count: record.fields.length,
         validation_issues: issues.join(","),
-      });
+      }, dupOf ? "superseded" : "indexed", dupOf ? `duplicate_of:${dupOf}` : changed ? "content_changed" : restored ? "restored" : revisit ? "revisit" : "first_index", `${record.fields.length} observations`);
       await store.setFacets(row.id, facetsOf(record), iso());
-      await lc.to(dupOf ? "superseded" : "indexed", dupOf ? `duplicate_of:${dupOf}` : changed ? "content_changed" : restored ? "restored" : revisit ? "revisit" : "first_index", `${record.fields.length} observations`);
       const observedCats = record.categories.filter((c) => c.state === "observed").length;
       await store.recordPattern(pattern, row.host, { indexed: index, failed: false, fields: record.fields.length, categories: observedCats, ms: Date.now() - t0 });
       if (dupOf) await store.event(row.id, "duplicate", `identical bytes to resource #${dupOf}; not indexed separately`);
@@ -463,9 +460,8 @@ export class AutonomousCrawler extends EventEmitter {
       // Default retrieval checks robots at every redirect destination before the
       // request. Preserve the restricted lifecycle rather than recording a network failure.
       if (err instanceof FetchBlockedError && err.reason === "robots_disallow_redirect") {
-        await lc.to("restricted", "robots_disallow_redirect", "robots.txt disallows redirect destination");
         try {
-          await finish("skipped", now + 30 * DAY, { last_error: "robots.txt disallows redirect destination", failures: 0 });
+          await finish("skipped", now + 30 * DAY, { last_error: "robots.txt disallows redirect destination", failures: 0 }, "restricted", "robots_disallow_redirect", "robots.txt disallows redirect destination");
           await store.event(row.id, "robots_disallowed", "redirect destination");
         } catch (settlementError) {
           await store.event(row.id, "claim_settlement_abandoned", (settlementError as Error).message.slice(0, 300)).catch(() => undefined);
@@ -477,9 +473,8 @@ export class AutonomousCrawler extends EventEmitter {
       await store.hostResult(row.host, false, null, now).catch(() => undefined);
       await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: 0, categories: 0, ms: Date.now() - t0 }).catch(() => undefined);
       const settle = async (to: LifecycleState, reason: string, state: ResourceState, due: number, event: string) => {
-        await lc.to(to, reason, msg).catch((e) => store.event(row.id, "lifecycle_error", (e as Error).message.slice(0, 300)));
         try {
-          await finish(state, due, { last_error: msg, failures: to === "skipped" ? 0 : failures });
+          await finish(state, due, { last_error: msg, failures: to === "skipped" ? 0 : failures }, to, reason, msg);
           await store.event(row.id, event, `${reason}: ${msg}`).catch(() => undefined);
         } catch (settlementError) {
           await store.event(row.id, "claim_settlement_abandoned", (settlementError as Error).message.slice(0, 300)).catch(() => undefined);
@@ -614,10 +609,11 @@ class Progress {
     private store: Corpus,
     private id: number,
     public cur: LifecycleState,
+    private fence?: SnapshotLeaseFence,
   ) {}
 
   async to(path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch?: Partial<Omit<ResourceRow, "id">>): Promise<void> {
-    this.cur = await this.store.transition(this.id, this.cur, path, reason, detail, patch);
+    this.cur = await this.store.transition(this.id, this.cur, path, reason, detail, patch, this.fence);
   }
 }
 

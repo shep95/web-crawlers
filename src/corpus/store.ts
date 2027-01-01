@@ -7,7 +7,7 @@ import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import type { MetadataField, ResourceRecord } from "../metadata/types.js";
-import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
+import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FinishLifecycle, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
 import { IllegalTransitionError, LEGACY_LIFECYCLE_SQL, LEGACY_REASON_SQL, LIFECYCLE_EXPR, assertTransition, canTransition, lifecycleFromLegacy, type LifecycleState } from "./lifecycle.js";
 import { facetsFromSnapshots, type ResourceFacets } from "./facets.js";
 import { SQLITE_DIALECT, collectCoverage, type CoverageRaw } from "./coverage.js";
@@ -328,23 +328,35 @@ export class SqliteCorpus implements Corpus {
     this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...patch, id });
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<void> {
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle): Promise<void> {
+    if (completion && !fence) throw new Error("terminal lifecycle requires a claim fence");
     const final = { ...patch, state, due_at: dueAt, lease_until: null };
+    const ts = new Date().toISOString();
+    if (completion) {
+      assertTransition(completion.from, completion.to, id);
+      Object.assign(final, { lifecycle: completion.to, lifecycle_at: ts, lifecycle_reason: completion.reason });
+    }
     if (!fence) { await this.setStage(id, final); return; }
     this.db.transaction(() => {
-      const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+      const row = this.db.prepare(`SELECT state, attempts, lease_until, ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = ?`).get(id) as (Pick<ResourceRow, "state" | "attempts" | "lease_until"> & { lc: string }) | undefined;
       assertSnapshotLease(id, row, fence);
+      if (completion && row?.lc !== completion.from) throw new IllegalTransitionError(row?.lc ?? null, completion.to, id, "terminal lifecycle changed");
       const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
       this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...final, id });
+      if (completion) this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES (?, ?, ?, ?, ?, ?)`).run(id, ts, completion.from, completion.to, completion.reason, completion.detail?.slice(0, 500) ?? null);
     }).immediate();
   }
 
-  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<LifecycleState> {
+  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<LifecycleState> {
     const steps = typeof path === "string" ? [path] : path;
     const to = assertTransition(from, steps, id);
     const ts = new Date().toISOString();
     const keys = Object.keys(patch).filter((k) => /^[a-z_]+$/.test(k) && !k.startsWith("lifecycle"));
     this.db.transaction(() => {
+      if (fence) {
+        const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+        assertSnapshotLease(id, row, fence);
+      }
       const r = this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}, `).join("")}lifecycle = @to, lifecycle_at = @ts, lifecycle_reason = @reason WHERE id = @id AND COALESCE(lifecycle, ${LEGACY_LIFECYCLE_SQL}) = @from`)
         .run({ ...Object.fromEntries(keys.map((k) => [k, (patch as Record<string, unknown>)[k]])), to, ts, reason, id, from });
       if (!r.changes) {
@@ -357,7 +369,7 @@ export class SqliteCorpus implements Corpus {
         ins.run(id, ts, prev, s, reason, detail?.slice(0, 500) ?? null);
         prev = s;
       }
-    })();
+    }).immediate();
     return to;
   }
 

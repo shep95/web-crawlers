@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import type { MetadataField, ResourceRecord } from "../metadata/types.js";
 import { LIFECYCLE_COLUMNS, coverageRows, metaText, recordBlob, rowToField, toPattern, valueText } from "./store.js";
-import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
+import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FinishLifecycle, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
 import { IllegalTransitionError, LEGACY_LIFECYCLE_SQL, LEGACY_REASON_SQL, LIFECYCLE_EXPR, assertTransition, canTransition, type LifecycleState } from "./lifecycle.js";
 import { facetsFromSnapshots, type ResourceFacets } from "./facets.js";
 import { PG_DIALECT, collectCoverage, type CoverageRaw } from "./coverage.js";
@@ -513,19 +513,27 @@ export class PgCorpus implements Corpus {
     await this.q(`UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<void> {
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle): Promise<void> {
+    if (completion && !fence) throw new Error("terminal lifecycle requires a claim fence");
     const final = { ...patch, state, due_at: dueAt, lease_until: null };
+    const ts = new Date().toISOString();
+    if (completion) {
+      assertTransition(completion.from, completion.to, id);
+      Object.assign(final, { lifecycle: completion.to, lifecycle_at: ts, lifecycle_reason: completion.reason });
+    }
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
       const host = (await client.query<{ host: string; leased_until: string }>(`SELECT h.host, h.leased_until FROM hosts h JOIN resources r ON r.host = h.host WHERE r.id = $1 FOR UPDATE OF h`, [id])).rows[0];
-      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null }>(`SELECT host, state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null; lc: string }>(`SELECT host, state, attempts, lease_until, ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
       if (fence) {
         assertSnapshotLease(id, row, fence);
         if (!host || !row || row.host !== host.host || Number(row.lease_until) !== Number(host.leased_until)) throw new LostLeaseError(id);
       }
+      if (completion && row?.lc !== completion.from) throw new IllegalTransitionError(row?.lc ?? null, completion.to, id, "terminal lifecycle changed");
       const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
       await client.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map(k => (final as Record<string, unknown>)[k])]);
+      if (completion) await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES ($1,$2,$3,$4,$5,$6)`, [id, ts, completion.from, completion.to, completion.reason, completion.detail?.slice(0, 500).replace(/\u0000/g, "") ?? null]);
       if (host && row && row.host === host.host) await client.query(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host.host]);
       await client.query("COMMIT");
     } catch (err) {
@@ -536,24 +544,41 @@ export class PgCorpus implements Corpus {
     }
   }
 
-  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<LifecycleState> {
+  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<LifecycleState> {
     const steps = typeof path === "string" ? [path] : path;
     const to = assertTransition(from, steps, id);
     const ts = new Date().toISOString();
     const keys = Object.keys(patch).filter((k) => /^[a-z_]+$/.test(k) && !k.startsWith("lifecycle"));
-    // Compare-and-set + stage columns + history in one statement: nothing is recorded unless the row was really in `from`.
-    const r = await this.q(
-      `WITH upd AS (UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 8}, `).join("")}lifecycle = $3, lifecycle_at = $4, lifecycle_reason = $5 WHERE id = $1 AND ${LIFECYCLE_EXPR} = $2 RETURNING id)
-       INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
-       SELECT upd.id, $4, s.from_state, s.to_state, $5, $6 FROM upd, json_to_recordset($7::json) AS s(from_state text, to_state text, ord int) ORDER BY s.ord
-       RETURNING id`,
-      [id, from, to, ts, reason, detail?.slice(0, 500).replace(/\u0000/g, "") ?? null, JSON.stringify(steps.map((s, i) => ({ from_state: i ? steps[i - 1] : from, to_state: s, ord: i }))), ...keys.map((k) => (patch as Record<string, unknown>)[k])],
-    );
-    if (!r.rowCount) {
-      const cur = (await this.q<{ lc: string }>(`SELECT ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1`, [id])).rows[0];
-      throw new IllegalTransitionError(cur?.lc ?? null, steps[0], id, cur ? `row is in ${cur.lc}, expected ${from}` : "no such resource");
+    const execute = async (executor: pg.Pool | pg.PoolClient): Promise<LifecycleState> => {
+      // Compare-and-set + stage columns + history in one statement: nothing is recorded unless the row was really in `from`.
+      const r = await executor.query(
+        `WITH upd AS (UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 8}, `).join("")}lifecycle = $3, lifecycle_at = $4, lifecycle_reason = $5 WHERE id = $1 AND ${LIFECYCLE_EXPR} = $2 RETURNING id)
+         INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
+         SELECT upd.id, $4, s.from_state, s.to_state, $5, $6 FROM upd, json_to_recordset($7::json) AS s(from_state text, to_state text, ord int) ORDER BY s.ord
+         RETURNING id`,
+        [id, from, to, ts, reason, detail?.slice(0, 500).replace(/\u0000/g, "") ?? null, JSON.stringify(steps.map((s, i) => ({ from_state: i ? steps[i - 1] : from, to_state: s, ord: i }))), ...keys.map((k) => (patch as Record<string, unknown>)[k])],
+      );
+      if (!r.rowCount) {
+        const cur = (await executor.query<{ lc: string }>(`SELECT ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1`, [id])).rows[0];
+        throw new IllegalTransitionError(cur?.lc ?? null, steps[0], id, cur ? `row is in ${cur.lc}, expected ${from}` : "no such resource");
+      }
+      return to;
+    };
+    if (!fence) return execute(this.pool);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const row = (await client.query<{ state: string; attempts: number; lease_until: string | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      assertSnapshotLease(id, row, fence);
+      const result = await execute(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
-    return to;
   }
 
   async transitionsFor(resourceId: number, limit = 100): Promise<TransitionRow[]> {
