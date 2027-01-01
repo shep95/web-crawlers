@@ -21,3 +21,9 @@ Record exact commit, platform, CPU, RAM, database version, configured limits, en
 - Q01: Unicode-preserving query generation and regression fixtures implemented; full backend and multilingual retrieval verification pending.
 - F02/F03/F04 and remaining backlog: pending.
 - Main is unchanged. All changes remain isolated on the development branch.
+
+## Wave 2 — F03 pre-fetch admission (partial)
+- Added process-wide non-blocking byte reservations before the persistent resource lease, with idempotent release after processing and release of unused grants or grants when leasing fails. Default decoded cap 20 MiB; each resource reserves 2x cap against a 160 MiB process-wide pool. This estimates the capacity needed for accumulated chunks plus buffer concatenation, not a guarantee of total memory usage.
+- Existing heap hysteresis and separate large-body parser slots remain. Status adds measured process RSS, external and array-buffer bytes, constrained-memory limit when available, and reservation counters.
+- Added byte-budget unit fixtures and SQLite crawler admission/cleanup regression fixture. Direct Node 22 tests passed three byte-budget cases and a separate process-level guard script (reservation exhaustion/cleanup, telemetry, hysteresis, parser slots). SQLite/Postgres crawler integration is not locally verified due inaccessible clone/dependency network. Other memory tasks (encoded cap, spool, isolated parsers, render/subresource/bootstrap budgets and full RSS stress benchmark) remain pending.
+- Initial draft CI run [53085491023](https://github.com/shep95/web-crawlers/actions/runs/53085491023) concluded failure; job exposed no steps and logs returned 404 BlobNotFound, so no verified root cause. Direct local Git still failed DNS. Do not mark F01, F03 or Q01 complete.

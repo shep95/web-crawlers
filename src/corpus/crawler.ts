@@ -7,7 +7,7 @@ import type { MetadataField, ResourceKind, ResourceRecord } from "../metadata/ty
 import { safeFetch, type SafeResponse, FetchBlockedError } from "../net/safe-fetch.js";
 import { checkUrl } from "../net/ip-guard.js";
 import { collectReferences, classifyReference, DEFAULT_LIMITS, type CrawlLimits, type Reference } from "./discovery.js";
-import { admitWork, withBodyBudget } from "./memory-guard.js";
+import { admitWork, crawlMaxBytes, reserveFetchCapacity, withBodyBudget } from "./memory-guard.js";
 import { allSourcesWithPolicy, partitionSources, type DisabledSource, type DiscoverySource } from "./bootstrap.js";
 import { SOURCE_FAMILIES, type RotationCoverage } from "./rotation.js";
 import { SYSTEM_RETENTION, type Corpus, type CrawlerProfile, type FrontierItem, type ResourceRow, type ResourceState } from "./types.js";
@@ -72,6 +72,7 @@ export function looksJsDependent(record: ResourceRecord, text: string): boolean 
 
 export class AutonomousCrawler extends EventEmitter {
   private store: Corpus;
+  private readonly maxBodyBytes: number;
   private deps: Required<Omit<CrawlerDeps, "limits" | "store" | "renderer">> & { limits: CrawlLimits; renderer: Renderer | null };
   private running = false;
   private stopping = false;
@@ -91,11 +92,12 @@ export class AutonomousCrawler extends EventEmitter {
   constructor(deps: CrawlerDeps) {
     super();
     this.store = deps.store;
+    this.maxBodyBytes = crawlMaxBytes();
     const profile = deps.profile ?? ((process.env.CRAWLER_PROFILE as CrawlerProfile) || "generalist");
     const policy = deps.sources ? partitionSources(deps.sources) : allSourcesWithPolicy();
     this.disabledSources = policy.disabled;
     this.deps = {
-      fetch: deps.fetch ?? ((url, headers) => safeFetch(url, { headers, maxBytes: Number(process.env.CRAWL_MAX_BYTES ?? 20 * 1024 * 1024), timeoutMs: 30_000 })),
+      fetch: deps.fetch ?? ((url, headers) => safeFetch(url, { headers, maxBytes: this.maxBodyBytes, timeoutMs: 30_000 })),
       robots: deps.robots ?? robotsAllows,
       sources: policy.enabled,
       limits: { ...DEFAULT_LIMITS, ...deps.limits },
@@ -163,12 +165,26 @@ export class AutonomousCrawler extends EventEmitter {
     if (free <= 0 || this.stopping) return 0;
     // Heap above the high-water mark: finish what is in flight, lease nothing new until it drains.
     if (!admitWork()) return 0;
-    const batch = await this.store.lease(free, 5 * 60_000, now, this.deps.profile);
-    for (const r of batch) {
-      const p = this.process(r).finally(() => this.inFlight.delete(p));
-      this.inFlight.add(p);
+    // Reserve capacity synchronously before acquiring persistent leases or fetching.
+    // No lease is held while waiting for a byte grant; unused grants are released.
+    const reservations = reserveFetchCapacity(free, this.maxBodyBytes);
+    if (reservations.length === 0) return 0;
+    let used = 0;
+    try {
+      const batch = await this.store.lease(reservations.length, 5 * 60_000, now, this.deps.profile);
+      if (batch.length > reservations.length) throw new Error("store returned more leases than requested");
+      for (const r of batch) {
+        const release = reservations[used++];
+        const p = this.process(r).finally(() => {
+          release();
+          this.inFlight.delete(p);
+        });
+        this.inFlight.add(p);
+      }
+      return batch.length;
+    } finally {
+      for (const release of reservations.slice(used)) release();
     }
-    return batch.length;
   }
 
   /** Process until nothing is due (tests / one-shot runs). */
@@ -265,6 +281,7 @@ export class AutonomousCrawler extends EventEmitter {
       if (row.last_modified) conditional["if-modified-since"] = row.last_modified;
       await store.event(row.id, revisit ? "revisit" : "retrieve", `${this.id}: ${row.url}`);
       let res = await this.deps.fetch(row.url, conditional);
+      if (res.body.length > this.maxBodyBytes) throw new Error("retrieval exceeded reserved decoded-body cap");
       return await withBodyBudget(res.body.length, async () => {
       const transport = `HTTP ${res.status}, ${res.body.length} bytes${res.truncated ? " (truncated at byte cap)" : ""}${res.redirects.length ? `, ${res.redirects.length} redirect(s)` : ""}`;
       await lc.to("fetched", `http_${res.status}`, transport, { retrieved_at: iso(), http_status: res.status, final_url: res.finalUrl });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { __resetMemoryGuard, admitWork, withBodyBudget, LARGE_BODY_BYTES } from "../src/corpus/memory-guard.js";
+import { __resetMemoryGuard, admitWork, withBodyBudget, LARGE_BODY_BYTES, crawlMaxBytes, reserveFetchCapacity, memoryStatus } from "../src/corpus/memory-guard.js";
 
 // Production crashed with "JavaScript heap out of memory" (5 crawlers x 4 jobs, 20 MB bodies).
 describe("memory guard", () => {
@@ -19,6 +19,33 @@ describe("memory guard", () => {
     active = 0; peak = 0;
     await Promise.all(Array.from({ length: 6 }, () => job(1024)));
     expect(peak).toBe(6);
+  });
+  it("reserves before leasing, releases unused reservations and recovers after lease errors", async () => {
+    const { AutonomousCrawler } = await import("../src/corpus/crawler.js");
+    const { SqliteCorpus } = await import("../src/corpus/store.js");
+    const store = new SqliteCorpus(":memory:");
+    const c = new AutonomousCrawler({ store, profile: "refresh", sources: [] });
+    const occupied = reserveFetchCapacity(1, Math.floor(memoryStatus().fetchReservations.limitBytes / 2));
+    const leased = vi.spyOn(store, "lease");
+    try {
+      expect(occupied.length).toBe(1);
+      expect(await c.tick()).toBe(0);
+      expect(leased).not.toHaveBeenCalled();
+    } finally {
+      occupied.forEach((release) => release());
+    }
+    try {
+      expect(await c.tick()).toBe(0);
+      expect(leased).toHaveBeenCalled();
+      expect(memoryStatus().fetchReservations.reservedBytes).toBe(0);
+      leased.mockRejectedValueOnce(new Error("lease failed"));
+      await expect(c.tick()).rejects.toThrow("lease failed");
+      expect(memoryStatus().fetchReservations.reservedBytes).toBe(0);
+      expect(crawlMaxBytes()).toBeGreaterThan(0);
+    } finally {
+      await c.stop();
+      await store.close();
+    }
   });
   it("a crawler under heap pressure leases nothing", async () => {
     const guard = await import("../src/corpus/memory-guard.js");
