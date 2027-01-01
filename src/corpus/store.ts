@@ -1,5 +1,5 @@
 import { renewalDeadline } from "./lease-renewal.js";
-import { assertSnapshotLease, type SnapshotLeaseFence } from "./snapshot-lease.js";
+import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence, type HostLeaseFence } from "./snapshot-lease.js";
 import Database from "better-sqlite3";
 import { isExcludedUrl } from "./host-policy.js";
 import { mkdirSync } from "node:fs";
@@ -300,18 +300,31 @@ export class SqliteCorpus implements Corpus {
     }).immediate();
   }
 
-  async touchHost(host: string, delayMs: number, now: number): Promise<void> {
-    this.db.prepare(`UPDATE hosts SET next_allowed_at = ?, crawl_delay_ms = ? WHERE host = ?`).run(now + delayMs, delayMs, host);
+  private mutateHost(host: string, fence: HostLeaseFence | undefined, mutate: () => void): void {
+    this.db.transaction(() => {
+      if (fence) {
+        const row = this.db.prepare(`SELECT host, state, attempts, lease_until FROM resources WHERE id = ?`).get(fence.resourceId) as Pick<ResourceRow, "host" | "state" | "attempts" | "lease_until"> | undefined;
+        assertSnapshotLease(fence.resourceId, row, fence);
+        if (row?.host !== host) throw new LostLeaseError(fence.resourceId);
+      }
+      mutate();
+    }).immediate();
   }
 
-  async hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void> {
-    if (ok) this.db.prepare(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = ? WHERE host = ?`).run(status, host);
-    else {
-      this.db.prepare(`UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = ? WHERE host = ?`).run(status, host);
-      const f = (this.db.prepare(`SELECT consecutive_failures f FROM hosts WHERE host = ?`).get(host) as { f: number } | undefined)?.f ?? 0;
-      // Exponential host back-off after repeated failures (circuit breaker), max 6 h.
-      if (f >= 3) this.db.prepare(`UPDATE hosts SET next_allowed_at = ? WHERE host = ?`).run(now + Math.min(6 * 3600_000, 60_000 * 2 ** (f - 3)), host);
-    }
+  async touchHost(host: string, delayMs: number, now: number, fence?: HostLeaseFence): Promise<void> {
+    this.mutateHost(host, fence, () => this.db.prepare(`UPDATE hosts SET next_allowed_at = ?, crawl_delay_ms = ? WHERE host = ?`).run(now + delayMs, delayMs, host));
+  }
+
+  async hostResult(host: string, ok: boolean, status: number | null, now: number, fence?: HostLeaseFence): Promise<void> {
+    this.mutateHost(host, fence, () => {
+      if (ok) this.db.prepare(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = ? WHERE host = ?`).run(status, host);
+      else {
+        this.db.prepare(`UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = ? WHERE host = ?`).run(status, host);
+        const f = (this.db.prepare(`SELECT consecutive_failures f FROM hosts WHERE host = ?`).get(host) as { f: number } | undefined)?.f ?? 0;
+        // Exponential host back-off after repeated failures (circuit breaker), max 6 h.
+        if (f >= 3) this.db.prepare(`UPDATE hosts SET next_allowed_at = ? WHERE host = ?`).run(now + Math.min(6 * 3600_000, 60_000 * 2 ** (f - 3)), host);
+      }
+    });
   }
 
   async get(id: number) {
@@ -322,10 +335,16 @@ export class SqliteCorpus implements Corpus {
     return this.db.prepare(`SELECT * FROM resources WHERE url = ?`).get(url) as ResourceRow | undefined;
   }
 
-  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void> {
+  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void> {
     const keys = Object.keys(patch);
     if (!keys.length) return;
-    this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...patch, id });
+    const mutate = () => this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...patch, id });
+    if (!fence) { mutate(); return; }
+    this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+      assertSnapshotLease(id, row, fence);
+      mutate();
+    }).immediate();
   }
 
   async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void> {

@@ -1,4 +1,4 @@
-import type { SnapshotLeaseFence } from "./snapshot-lease.js";
+import type { SnapshotLeaseFence, HostLeaseFence } from "./snapshot-lease.js";
 import type { CategoryCoverage, MetadataField, QualityReport, Relationship, ResourceRecord } from "../metadata/types.js";
 import type { LifecycleState } from "./lifecycle.js";
 import type { ResourceFacets } from "./facets.js";
@@ -188,11 +188,11 @@ export interface Corpus {
   lease(n: number, leaseMs: number, now: number, profile?: CrawlerProfile): Promise<ResourceRow[]>;
   /** Extend a still-current claim; reject expired/replaced claims rather than revive them. */
   renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number>;
-  touchHost(host: string, delayMs: number, now: number): Promise<void>;
-  hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void>;
+  touchHost(host: string, delayMs: number, now: number, fence?: HostLeaseFence): Promise<void>;
+  hostResult(host: string, ok: boolean, status: number | null, now: number, fence?: HostLeaseFence): Promise<void>;
   get(id: number): Promise<ResourceRow | undefined>;
   byUrl(url: string): Promise<ResourceRow | undefined>;
-  setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void>;
+  setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void>;
   /** Final state for this processing round; releases the host lease. */
   finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void>;
 

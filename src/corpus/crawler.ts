@@ -267,6 +267,7 @@ export class AutonomousCrawler extends EventEmitter {
     const pattern = patternKey(row.url.split("#")[0]);
     const iso = () => new Date(this.deps.now()).toISOString();
     const leaseFence = { attempt: row.attempts, now: () => this.deps.now() };
+    const hostFence = { ...leaseFence, resourceId: row.id };
     const lc = new Progress(store, row.id, row.lifecycle ?? "leased", leaseFence);
     const heartbeat = startLeaseHeartbeat({ deadline: row.lease_until, now: leaseFence.now, renew: () => store.renewLease(row.id, leaseFence, CRAWL_LEASE_MS) });
     const renew = heartbeat.checkpoint;
@@ -291,7 +292,7 @@ export class AutonomousCrawler extends EventEmitter {
         return;
       }
       const delay = Math.max(this.deps.hostDelayMs, (rb.crawlDelay ?? 0) * 1000);
-      await store.touchHost(row.host, delay, now);
+      await store.touchHost(row.host, delay, now, hostFence);
       if (!revisit && rb.sitemaps.length && (await store.hostStats(row.host)).pages === 0) {
         await store.enqueue(rb.sitemaps.slice(0, 3).map((s) => ({ url: s, priority: 50, depth: row.depth + 1, via: "robots_sitemap", purpose: "discovery" as const, parentId: row.id, relation: "sitemap", scope: "site" })), now);
       }
@@ -312,7 +313,7 @@ export class AutonomousCrawler extends EventEmitter {
       const outcome = classifyHttp(res.status);
 
       if (outcome === "not_modified") {
-        await store.hostResult(row.host, true, 304, now);
+        await store.hostResult(row.host, true, 304, now, hostFence);
         const unchanged = row.unchanged_count + 1;
         await finish("indexed", now + this.revisitInterval(row.change_count, unchanged), { unchanged_count: unchanged, failures: 0 }, row.duplicate_of ? "superseded" : "indexed", "not_modified", "conditional request: unchanged since last snapshot");
         await store.event(row.id, "not_modified", "conditional request: unchanged since last snapshot");
@@ -330,7 +331,7 @@ export class AutonomousCrawler extends EventEmitter {
       const failures = (row.failures ?? 0) + 1;
       if (outcome === "retryable" && failures < RETRY_POLICY.maxAttempts) {
         const wait = RETRY_POLICY.backoffMs(failures, retryAfterMs(res.headers["retry-after"], now));
-        await store.hostResult(row.host, false, res.status, now);
+        await store.hostResult(row.host, false, res.status, now, hostFence);
         await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: 0, categories: 0, ms: Date.now() - t0 });
         await finish(resting, now + wait, { failures, last_error: `HTTP ${res.status}` }, "failed_retryable", `http_${res.status}`, `attempt ${failures}/${RETRY_POLICY.maxAttempts}; retry in ${Math.round(wait / 60_000)} min`);
         await store.event(row.id, "retry_scheduled", `HTTP ${res.status}: attempt ${failures}/${RETRY_POLICY.maxAttempts}, next in ${Math.round(wait / 60_000)} min`);
@@ -355,11 +356,11 @@ export class AutonomousCrawler extends EventEmitter {
       }
       await renew();
       // An error page went through transport-level extractors only: the resource's content was not inspected.
-      if (errorResponse) await store.setStage(row.id, { kind: record.kind, mime: record.mimeType });
+      if (errorResponse) await store.setStage(row.id, { kind: record.kind, mime: record.mimeType }, leaseFence);
       const extractors = record.processing.extractors.map((e) => e.id.split("@")[0]).join(",");
       await store.event(row.id, "inspected", `${errorResponse ? "error response; transport-level only — " : ""}format ${record.kind} (${record.mimeType ?? "unknown"}), extractors: ${extractors}`);
       await store.recordExtractorRuns(record.processing.extractors);
-      await store.hostResult(row.host, !errorResponse || res.status === 404 || res.status === 410, res.status, now);
+      await store.hostResult(row.host, !errorResponse || res.status === 404 || res.status === 410, res.status, now, hostFence);
       const prev = await store.latestSnapshot(row.id);
 
       if (errorResponse) {
@@ -467,7 +468,12 @@ export class AutonomousCrawler extends EventEmitter {
       }
       const cls = classifyError(err);
       const failures = (row.failures ?? 0) + 1;
-      await store.hostResult(row.host, false, null, now).catch(() => undefined);
+      try { await store.hostResult(row.host, false, null, now, hostFence); } catch (hostError) {
+        if (hostError instanceof LostLeaseError) {
+          await store.event(row.id, "stale_claim_rejected", hostError.message).catch(() => undefined);
+          return;
+        }
+      }
       await store.recordPattern(pattern, row.host, { indexed: false, failed: true, fields: 0, categories: 0, ms: Date.now() - t0 }).catch(() => undefined);
       const settle = async (to: LifecycleState, reason: string, state: ResourceState, due: number, event: string) => {
         try {

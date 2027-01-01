@@ -24,3 +24,8 @@ export function assertSnapshotLease(
     throw new LostLeaseError(resourceId);
   }
 }
+
+/** Host mutations must belong to the exact resource claim that requested them. */
+export interface HostLeaseFence extends SnapshotLeaseFence {
+  resourceId: number;
+}

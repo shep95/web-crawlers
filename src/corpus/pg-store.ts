@@ -1,5 +1,5 @@
 import { renewalDeadline } from "./lease-renewal.js";
-import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence } from "./snapshot-lease.js";
+import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence, type HostLeaseFence } from "./snapshot-lease.js";
 import pg from "pg";
 import { withLeaseTransaction } from "./lease-transaction.js";
 import { pgTsQuery } from "./query-terms.js";
@@ -480,21 +480,42 @@ export class PgCorpus implements Corpus {
     }
   }
 
-  async touchHost(host: string, delayMs: number, now: number): Promise<void> {
-    await this.q(`UPDATE hosts SET next_allowed_at = $2, crawl_delay_ms = $3 WHERE host = $1`, [host, now + delayMs, delayMs]);
+  private async mutateHost(host: string, fence: HostLeaseFence | undefined, mutate: (executor: pg.Pool | pg.PoolClient) => Promise<unknown>): Promise<void> {
+    if (!fence) { await mutate(this.pool); return; }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const h = (await client.query<{ leased_until: string }>(`SELECT leased_until FROM hosts WHERE host = $1 FOR UPDATE`, [host])).rows[0];
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null }>(`SELECT host, state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [fence.resourceId])).rows[0];
+      assertSnapshotLease(fence.resourceId, row, fence);
+      if (!h || !row || row.host !== host || Number(row.lease_until) !== Number(h.leased_until)) throw new LostLeaseError(fence.resourceId);
+      await mutate(client);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
-  async hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void> {
-    if (ok) {
-      await this.q(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = $2 WHERE host = $1`, [host, status]);
-      return;
-    }
-    await this.q(
-      `UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = $2,
-         next_allowed_at = CASE WHEN consecutive_failures + 1 >= 3 THEN $3 + LEAST(21600000, 60000 * POWER(2, consecutive_failures - 2))::bigint ELSE next_allowed_at END
-       WHERE host = $1`,
-      [host, status, now],
-    );
+  async touchHost(host: string, delayMs: number, now: number, fence?: HostLeaseFence): Promise<void> {
+    await this.mutateHost(host, fence, executor => executor.query(`UPDATE hosts SET next_allowed_at = $2, crawl_delay_ms = $3 WHERE host = $1`, [host, now + delayMs, delayMs]));
+  }
+
+  async hostResult(host: string, ok: boolean, status: number | null, now: number, fence?: HostLeaseFence): Promise<void> {
+    await this.mutateHost(host, fence, async executor => {
+      if (ok) {
+        await executor.query(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = $2 WHERE host = $1`, [host, status]);
+        return;
+      }
+      await executor.query(
+        `UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = $2,
+           next_allowed_at = CASE WHEN consecutive_failures + 1 >= 3 THEN $3 + LEAST(21600000, 60000 * POWER(2, consecutive_failures - 2))::bigint ELSE next_allowed_at END
+         WHERE host = $1`,
+        [host, status, now],
+      );
+    });
   }
 
   async get(id: number) {
@@ -507,10 +528,24 @@ export class PgCorpus implements Corpus {
     return r.rows[0] ? toRow(r.rows[0]) : undefined;
   }
 
-  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void> {
+  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void> {
     const keys = Object.keys(patch).filter((k) => /^[a-z_]+$/.test(k));
     if (!keys.length) return;
-    await this.q(`UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
+    const mutate = (executor: pg.Pool | pg.PoolClient) => executor.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
+    if (!fence) { await mutate(this.pool); return; }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const row = (await client.query<{ state: string; attempts: number; lease_until: string | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      assertSnapshotLease(id, row, fence);
+      await mutate(client);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void> {
