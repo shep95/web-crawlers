@@ -1,6 +1,6 @@
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
-import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
-import type { Readable, Transform } from "node:stream";
+import type { Readable } from "node:stream";
+import { readBoundedBody, validateBodyLimit } from "./bounded-body.js";
 import { Agent, ProxyAgent, request, type Dispatcher } from "undici";
 import { checkUrl, isPublicAddress } from "./ip-guard.js";
 
@@ -13,8 +13,12 @@ export interface SafeFetchOptions {
   method?: "GET" | "HEAD";
   timeoutMs?: number;
   maxBytes?: number;
+  /** Independent cap on encoded bytes passed to the decoder. */
+  maxEncodedBytes?: number;
   maxRedirects?: number;
   followRedirects?: boolean;
+  /** Optional policy gate evaluated for each redirect destination before any request to it. */
+  authorizeRedirect?: (targetUrl: string, previousUrl: string, signal: AbortSignal) => boolean | Promise<boolean>;
   userAgent?: string;
   accept?: string;
   headers?: Record<string, string>;
@@ -33,8 +37,11 @@ export interface SafeResponse {
   status: number;
   headers: Record<string, string>;
   body: Buffer;
-  /** True when the body was cut at maxBytes. */
+  /** True when either encoded or decoded input was cut at its cap. */
   truncated: boolean;
+  encodedTruncated?: boolean;
+  decodedTruncated?: boolean;
+  encodedAcceptedBytes?: number;
   /** Wire bytes before decompression (when known). */
   encodedBytes: number;
   redirects: RedirectHop[];
@@ -114,48 +121,6 @@ export function getEgressMode(): "direct" | "proxy" {
   return egressMode;
 }
 
-function decoderFor(encoding: string | undefined): Transform | null {
-  switch ((encoding ?? "").trim().toLowerCase()) {
-    case "gzip":
-    case "x-gzip":
-      return createGunzip();
-    case "deflate":
-      return createInflate();
-    case "br":
-      return createBrotliDecompress();
-    default:
-      return null;
-  }
-}
-
-async function readCapped(
-  stream: Readable,
-  maxBytes: number,
-): Promise<{ body: Buffer; truncated: boolean; bytes: number }> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let truncated = false;
-  try {
-    for await (const chunk of stream) {
-      const buf = chunk as Buffer;
-      if (size + buf.length > maxBytes) {
-        chunks.push(buf.subarray(0, maxBytes - size));
-        size = maxBytes;
-        truncated = true;
-        break;
-      }
-      chunks.push(buf);
-      size += buf.length;
-    }
-  } finally {
-    // Destroying an undici body emits 'error' (RequestAbortedError); a listener must exist
-    // or Node treats it as an unhandled stream error and terminates the process.
-    stream.on("error", noop);
-    stream.destroy();
-  }
-  return { body: Buffer.concat(chunks), truncated, bytes: size };
-}
-
 function headerRecord(raw: Record<string, string | string[] | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -176,7 +141,8 @@ function headerRecord(raw: Record<string, string | string[] | undefined>): Recor
 export const __testing = { allowLoopback: false, dispatcher: null as Dispatcher | null };
 
 export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Promise<SafeResponse> {
-  const maxBytes = opts.maxBytes ?? 15 * 1024 * 1024;
+  const maxBytes = validateBodyLimit(opts.maxBytes ?? 15 * 1024 * 1024, "decoded byte cap");
+  const maxEncodedBytes = validateBodyLimit(opts.maxEncodedBytes ?? Math.max(maxBytes, 64 * 1024), "encoded byte cap");
   const maxRedirects = opts.maxRedirects ?? 6;
   const timeoutMs = opts.timeoutMs ?? 20_000;
   const started = Date.now();
@@ -191,6 +157,15 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const check = __testing.allowLoopback && /^http:\/\/127\.0\.0\.1:/.test(current) ? ({ ok: true, url: new URL(current) } as const) : checkUrl(current);
     if (!check.ok) throw new FetchBlockedError(check.reason, current);
+    // Apply per-path policy before contacting the redirected resource, including
+    // same-origin redirects. Robots-file retrieval itself does not set this gate
+    // (which avoids recursive robots lookups).
+    signal.throwIfAborted();
+    if (hop > 0 && opts.authorizeRedirect) {
+      const allowed = await opts.authorizeRedirect(check.url.toString(), redirects[hop - 1].url, signal);
+      signal.throwIfAborted();
+      if (!allowed) throw new FetchBlockedError("redirect_policy_disallowed", current);
+    }
     const res = await request(check.url, {
       method: opts.method ?? "GET",
       dispatcher: disp,
@@ -206,7 +181,7 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
     });
     const ttfbMs = Date.now() - started;
     const headers = headerRecord(res.headers as Record<string, string | string[]>);
-    // Swallow the abort error that destroy() emits on purpose (see readCapped).
+    // Swallow the abort error that destroy() emits on purpose (see readBoundedBody).
     res.body.on("error", noop);
     if (opts.followRedirects !== false && res.statusCode >= 300 && res.statusCode < 400 && headers.location) {
       res.body.destroy();
@@ -216,23 +191,7 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       continue;
     }
 
-    const decoder = opts.method === "HEAD" ? null : decoderFor(headers["content-encoding"]);
-    let encodedBytes = 0;
-    res.body.on("data", (c: Buffer) => {
-      encodedBytes += c.length;
-    });
-    const source: Readable = decoder ? (res.body.pipe(decoder) as unknown as Readable) : (res.body as unknown as Readable);
-    if (decoder) res.body.on("error", (e) => decoder.destroy(e));
-    let read: { body: Buffer; truncated: boolean; bytes: number };
-    try {
-      read = await readCapped(source, maxBytes);
-    } catch (err) {
-      // Corrupt compressed stream: report as empty body rather than crashing the pipeline.
-      if ((err as NodeJS.ErrnoException).code?.startsWith("Z_")) read = { body: Buffer.alloc(0), truncated: false, bytes: 0 };
-      else throw err;
-    } finally {
-      res.body.destroy();
-    }
+    const read = await readBoundedBody(res.body as unknown as Readable, opts.method === "HEAD" ? undefined : headers["content-encoding"], maxEncodedBytes, maxBytes);
     const host = new URL(current).hostname;
     return {
       requestedUrl: rawUrl,
@@ -241,7 +200,10 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       headers,
       body: read.body,
       truncated: read.truncated,
-      encodedBytes,
+      encodedBytes: read.encodedBytes,
+      encodedAcceptedBytes: read.encodedAcceptedBytes,
+      encodedTruncated: read.encodedTruncated,
+      decodedTruncated: read.decodedTruncated,
       redirects,
       remoteAddress: resolvedHosts.get(host) ?? null,
       timings: { startedAt, ttfbMs, totalMs: Date.now() - started },

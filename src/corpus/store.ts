@@ -1,3 +1,8 @@
+import { hostBatches, mergeHostStats, type HostStats } from "./host-stats.js";
+import { credentialBearingUrl } from "../text/url-privacy.js";
+import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
+import { renewalDeadline } from "./lease-renewal.js";
+import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence, type HostLeaseFence } from "./snapshot-lease.js";
 import Database from "better-sqlite3";
 import { isExcludedUrl } from "./host-policy.js";
 import { mkdirSync } from "node:fs";
@@ -5,7 +10,7 @@ import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import type { MetadataField, ResourceRecord } from "../metadata/types.js";
-import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
+import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FinishLifecycle, type SnapshotPublication, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
 import { IllegalTransitionError, LEGACY_LIFECYCLE_SQL, LEGACY_REASON_SQL, LIFECYCLE_EXPR, assertTransition, canTransition, lifecycleFromLegacy, type LifecycleState } from "./lifecycle.js";
 import { facetsFromSnapshots, type ResourceFacets } from "./facets.js";
 import { SQLITE_DIALECT, collectCoverage, type CoverageRaw } from "./coverage.js";
@@ -166,12 +171,19 @@ export class SqliteCorpus implements Corpus {
   constructor(readonly path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
-    this.db.exec(SCHEMA);
-    this.db.exec(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
-    const now = Date.now();
-    if (this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('content-text-v1', ?)`).run(now).changes)
-      this.db.prepare(`UPDATE resources SET due_at = ? + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`).run(now);
-    this.migrateLifecycle(now);
+    try {
+      this.db.exec(SCHEMA);
+      this.db.transaction(() => {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
+        const now = Date.now();
+        if (this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('content-text-v1', ?)`).run(now).changes)
+          this.db.prepare(`UPDATE resources SET due_at = ? + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`).run(now);
+        this.migrateLifecycle(now);
+      }).immediate();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
   }
 
   /**
@@ -184,13 +196,14 @@ export class SqliteCorpus implements Corpus {
     for (const [c, def] of LIFECYCLE_COLUMNS) if (!cols.has(c)) this.db.exec(`ALTER TABLE resources ADD COLUMN ${c} ${def}`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_res_lifecycle ON resources(lifecycle)`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_res_facets_pending ON resources(id) WHERE facets_at IS NULL`);
-    if (!this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', ?)`).run(now).changes) return;
+    // The old startup path could commit its marker before the backfill. A new
+    // repair migration checks the actual pending rows regardless of that marker.
+    if (!this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('lifecycle-atomic-v2', ?)`).run(now).changes) return;
     const ts = new Date(now).toISOString();
-    this.db.transaction(() => {
-      this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
+    this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
         SELECT id, ?, 'legacy:' || state, ${LEGACY_LIFECYCLE_SQL}, 'migration:lifecycle-v1', ${LEGACY_REASON_SQL} FROM resources WHERE lifecycle IS NULL`).run(ts);
-      this.db.prepare(`UPDATE resources SET lifecycle = ${LEGACY_LIFECYCLE_SQL}, lifecycle_reason = ${LEGACY_REASON_SQL}, lifecycle_at = COALESCE(indexed_at, retrieved_at, discovered_at) WHERE lifecycle IS NULL`).run();
-    })();
+    this.db.prepare(`UPDATE resources SET lifecycle = ${LEGACY_LIFECYCLE_SQL}, lifecycle_reason = ${LEGACY_REASON_SQL}, lifecycle_at = COALESCE(indexed_at, retrieved_at, discovered_at) WHERE lifecycle IS NULL`).run();
+    this.db.prepare(`INSERT OR IGNORE INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', ?)`).run(now);
   }
 
   async close(): Promise<void> {
@@ -213,7 +226,7 @@ export class SqliteCorpus implements Corpus {
   }
 
   async enqueue(items: FrontierItem[], now = Date.now()): Promise<number> {
-    items = items.filter((i) => !isExcludedUrl(i.url));
+    items = items.filter((i) => !isExcludedUrl(i.url) && !credentialBearingUrl(i.url)).map(i => ({ ...i, ...(i.anchor ? { anchor: redactDiagnostic(i.anchor).text } : {}) }));
     const insert = this.db.prepare(`INSERT INTO resources (url, url_hash, host, state, priority, depth, via, purpose, parent_id, due_at, discovered_at, lifecycle, lifecycle_at, lifecycle_reason)
       VALUES (@url, @hash, @host, 'queued', @priority, @depth, @via, @purpose, @parentId, @due, @ts, 'discovered', @ts, @via)
       ON CONFLICT(url) DO UPDATE SET priority = MAX(priority, excluded.priority) WHERE state = 'queued'`);
@@ -246,6 +259,15 @@ export class SqliteCorpus implements Corpus {
 
   async hostStats(host: string) {
     return (this.db.prepare(`SELECT pages, enqueued FROM hosts WHERE host = ?`).get(host) as { pages: number; enqueued: number } | undefined) ?? { pages: 0, enqueued: 0 };
+  }
+
+  async hostStatsBatch(hosts: readonly string[]): Promise<Map<string, HostStats>> {
+    const out = new Map<string, HostStats>();
+    for (const batch of hostBatches(hosts)) {
+      const rows = this.db.prepare(`SELECT host, pages, enqueued FROM hosts WHERE host IN (${batch.map(() => "?").join(",")})`).all(...batch) as (HostStats & { host: string })[];
+      mergeHostStats(out, batch, rows);
+    }
+    return out;
   }
 
   async frontierSize(): Promise<number> {
@@ -286,21 +308,43 @@ export class SqliteCorpus implements Corpus {
         out.push({ ...p, state: "leased", lease_until: now + leaseMs, attempts: p.attempts + 1, lifecycle: "leased", lifecycle_at: ts, lifecycle_reason: reason, previous_state: p.state } as ResourceRow);
       }
       return out;
-    })();
+    }).immediate();
   }
 
-  async touchHost(host: string, delayMs: number, now: number): Promise<void> {
-    this.db.prepare(`UPDATE hosts SET next_allowed_at = ?, crawl_delay_ms = ? WHERE host = ?`).run(now + delayMs, delayMs, host);
+  async renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number> {
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+      const next = renewalDeadline(id, row, fence, leaseMs);
+      this.db.prepare(`UPDATE resources SET lease_until = ? WHERE id = ?`).run(next, id);
+      return next;
+    }).immediate();
   }
 
-  async hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void> {
-    if (ok) this.db.prepare(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = ? WHERE host = ?`).run(status, host);
-    else {
-      this.db.prepare(`UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = ? WHERE host = ?`).run(status, host);
-      const f = (this.db.prepare(`SELECT consecutive_failures f FROM hosts WHERE host = ?`).get(host) as { f: number } | undefined)?.f ?? 0;
-      // Exponential host back-off after repeated failures (circuit breaker), max 6 h.
-      if (f >= 3) this.db.prepare(`UPDATE hosts SET next_allowed_at = ? WHERE host = ?`).run(now + Math.min(6 * 3600_000, 60_000 * 2 ** (f - 3)), host);
-    }
+  private mutateHost(host: string, fence: HostLeaseFence | undefined, mutate: () => void): void {
+    this.db.transaction(() => {
+      if (fence) {
+        const row = this.db.prepare(`SELECT host, state, attempts, lease_until FROM resources WHERE id = ?`).get(fence.resourceId) as Pick<ResourceRow, "host" | "state" | "attempts" | "lease_until"> | undefined;
+        assertSnapshotLease(fence.resourceId, row, fence);
+        if (row?.host !== host) throw new LostLeaseError(fence.resourceId);
+      }
+      mutate();
+    }).immediate();
+  }
+
+  async touchHost(host: string, delayMs: number, now: number, fence?: HostLeaseFence): Promise<void> {
+    this.mutateHost(host, fence, () => this.db.prepare(`UPDATE hosts SET next_allowed_at = ?, crawl_delay_ms = ? WHERE host = ?`).run(now + delayMs, delayMs, host));
+  }
+
+  async hostResult(host: string, ok: boolean, status: number | null, now: number, fence?: HostLeaseFence): Promise<void> {
+    this.mutateHost(host, fence, () => {
+      if (ok) this.db.prepare(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = ? WHERE host = ?`).run(status, host);
+      else {
+        this.db.prepare(`UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = ? WHERE host = ?`).run(status, host);
+        const f = (this.db.prepare(`SELECT consecutive_failures f FROM hosts WHERE host = ?`).get(host) as { f: number } | undefined)?.f ?? 0;
+        // Exponential host back-off after repeated failures (circuit breaker), max 6 h.
+        if (f >= 3) this.db.prepare(`UPDATE hosts SET next_allowed_at = ? WHERE host = ?`).run(now + Math.min(6 * 3600_000, 60_000 * 2 ** (f - 3)), host);
+      }
+    });
   }
 
   async get(id: number) {
@@ -311,22 +355,50 @@ export class SqliteCorpus implements Corpus {
     return this.db.prepare(`SELECT * FROM resources WHERE url = ?`).get(url) as ResourceRow | undefined;
   }
 
-  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void> {
+  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void> {
     const keys = Object.keys(patch);
     if (!keys.length) return;
-    this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...patch, id });
+    const mutate = () => this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...patch, id });
+    if (!fence) { mutate(); return; }
+    this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+      assertSnapshotLease(id, row, fence);
+      mutate();
+    }).immediate();
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<void> {
-    await this.setStage(id, { ...patch, state, due_at: dueAt, lease_until: null });
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void> {
+    if ((completion || publication) && !fence) throw new Error("terminal lifecycle/publication requires a claim fence");
+    if (publication && !completion) throw new Error("publication requires terminal lifecycle");
+    const final = { ...patch, state, due_at: dueAt, lease_until: null };
+    const ts = new Date().toISOString();
+    if (completion) {
+      assertTransition(completion.from, completion.to, id);
+      Object.assign(final, { lifecycle: completion.to, lifecycle_at: ts, lifecycle_reason: completion.reason });
+    }
+    if (!fence) { await this.setStage(id, final); return; }
+    this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT state, attempts, lease_until, ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = ?`).get(id) as (Pick<ResourceRow, "state" | "attempts" | "lease_until"> & { lc: string }) | undefined;
+      assertSnapshotLease(id, row, fence);
+      if (completion && row?.lc !== completion.from) throw new IllegalTransitionError(row?.lc ?? null, completion.to, id, "terminal lifecycle changed");
+      if (publication) this.writeSnapshot(id, publication.record, publication);
+      const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
+      this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}`).join(", ")} WHERE id = @id`).run({ ...final, id });
+      if (publication) this.writeFacetsInTransaction(id, publication.facets, publication.at, false);
+      if (completion) this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES (?, ?, ?, ?, ?, ?)`).run(id, ts, completion.from, completion.to, completion.reason, (completion.detail == null ? null : redactDiagnostic(completion.detail).text.slice(0, 500)) ?? null);
+    }).immediate();
   }
 
-  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<LifecycleState> {
+  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<LifecycleState> {
     const steps = typeof path === "string" ? [path] : path;
     const to = assertTransition(from, steps, id);
     const ts = new Date().toISOString();
     const keys = Object.keys(patch).filter((k) => /^[a-z_]+$/.test(k) && !k.startsWith("lifecycle"));
     this.db.transaction(() => {
+      if (fence) {
+        const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(id) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+        assertSnapshotLease(id, row, fence);
+      }
       const r = this.db.prepare(`UPDATE resources SET ${keys.map((k) => `${k} = @${k}, `).join("")}lifecycle = @to, lifecycle_at = @ts, lifecycle_reason = @reason WHERE id = @id AND COALESCE(lifecycle, ${LEGACY_LIFECYCLE_SQL}) = @from`)
         .run({ ...Object.fromEntries(keys.map((k) => [k, (patch as Record<string, unknown>)[k]])), to, ts, reason, id, from });
       if (!r.changes) {
@@ -336,10 +408,10 @@ export class SqliteCorpus implements Corpus {
       const ins = this.db.prepare(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES (?, ?, ?, ?, ?, ?)`);
       let prev: string = from;
       for (const s of steps) {
-        ins.run(id, ts, prev, s, reason, detail?.slice(0, 500) ?? null);
+        ins.run(id, ts, prev, s, reason, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500)) ?? null);
         prev = s;
       }
-    })();
+    }).immediate();
     return to;
   }
 
@@ -353,14 +425,16 @@ export class SqliteCorpus implements Corpus {
   }
 
   private writeFacets(resourceId: number, facets: ResourceFacets, at: string, onlyIfUnmeasured: boolean): void {
-    this.db.transaction(() => {
-      const r = this.db.prepare(`UPDATE resources SET language = ?, published_at = ?, categories_observed = ?, mime = COALESCE(?, mime), facets_at = ? WHERE id = ?${onlyIfUnmeasured ? " AND facets_at IS NULL" : ""}`)
-        .run(facets.language, facets.published_at, facets.categories_observed, facets.mime, at, resourceId);
-      if (!r.changes) return;
-      this.db.prepare(`DELETE FROM resource_coverage WHERE resource_id = ?`).run(resourceId);
-      const ins = this.db.prepare(`INSERT INTO resource_coverage (resource_id, category, state, fields, observed, source_declared, corroborated, inferred, contradicted, extraction_failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const c of coverageRows(facets)) ins.run(resourceId, c.category, c.state, c.fields, c.byStatus.observed, c.byStatus.source_declared, c.byStatus.corroborated, c.byStatus.inferred, c.byStatus.contradicted, c.byStatus.extraction_failed);
-    })();
+    this.db.transaction(() => this.writeFacetsInTransaction(resourceId, facets, at, onlyIfUnmeasured)).immediate();
+  }
+
+  private writeFacetsInTransaction(resourceId: number, facets: ResourceFacets, at: string, onlyIfUnmeasured: boolean): void {
+    const r = this.db.prepare(`UPDATE resources SET language = ?, published_at = ?, categories_observed = ?, mime = COALESCE(?, mime), facets_at = ? WHERE id = ?${onlyIfUnmeasured ? " AND facets_at IS NULL" : ""}`)
+      .run(facets.language, facets.published_at, facets.categories_observed, facets.mime, at, resourceId);
+    if (!r.changes) return;
+    this.db.prepare(`DELETE FROM resource_coverage WHERE resource_id = ?`).run(resourceId);
+    const ins = this.db.prepare(`INSERT INTO resource_coverage (resource_id, category, state, fields, observed, source_declared, corroborated, inferred, contradicted, extraction_failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const c of coverageRows(facets)) ins.run(resourceId, c.category, c.state, c.fields, c.byStatus.observed, c.byStatus.source_declared, c.byStatus.corroborated, c.byStatus.inferred, c.byStatus.contradicted, c.byStatus.extraction_failed);
   }
 
   async coverageRaw(now: number): Promise<CoverageRaw> {
@@ -403,25 +477,35 @@ export class SqliteCorpus implements Corpus {
     return (this.db.prepare(`SELECT * FROM observations WHERE snapshot_id = ? ORDER BY category, id`).all(snapshotId) as Array<Record<string, unknown>>).map(rowToField);
   }
 
-  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean; leaseFence?: SnapshotLeaseFence }): Promise<number> {
     return this.db.transaction(() => {
-      const snap = this.db
-        .prepare(`INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null);
-      const sid = Number(snap.lastInsertRowid);
-      const ins = this.db.prepare(`INSERT INTO observations (resource_id, snapshot_id, category, field, value_json, value_text, original, status, evidence_type, scope, method, extractor, evidence, sensitivity, masked, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const f of record.fields) ins.run(resourceId, sid, f.category, f.field, JSON.stringify(f.value), valueText(f.value), f.original ?? null, f.status, f.evidenceType, f.scope, f.method, f.extractor, f.evidence ?? null, f.sensitivity ?? null, f.masked ? 1 : 0, f.observedAt);
-      const relIns = this.db.prepare(`INSERT INTO relationships (source_id, target_url, target_id, type, purpose, scope, evidence, method, status, observed_at)
-        VALUES (?, ?, (SELECT id FROM resources WHERE url = ?), ?, NULL, 'resource', ?, ?, ?, ?)
-        ON CONFLICT(source_id, target_url, type) DO UPDATE SET evidence = excluded.evidence, observed_at = excluded.observed_at, target_id = COALESCE(relationships.target_id, excluded.target_id)`);
-      for (const r of record.relationships) relIns.run(resourceId, r.target, r.target, r.type, r.evidence, r.method, r.status, record.fetchedAt);
-      const old = this.db.prepare(`SELECT id FROM snapshots WHERE resource_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?`).all(resourceId, SYSTEM_RETENTION.snapshotsPerResource) as Array<{ id: number }>;
-      for (const o of old) this.db.prepare(`DELETE FROM snapshots WHERE id = ?`).run(o.id);
-      this.db.prepare(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = ?) WHERE id = ?`).run(resourceId, resourceId);
-      this.db.prepare(`DELETE FROM corpus_fts WHERE rowid = ?`).run(resourceId);
-      if (opts.index) this.db.prepare(`INSERT INTO corpus_fts (rowid, title, description, meta, body, url) VALUES (?, ?, ?, ?, ?, ?)`).run(resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT), record.finalUrl);
-      return sid;
-    })();
+      if (opts.leaseFence) {
+        const row = this.db.prepare(`SELECT state, attempts, lease_until FROM resources WHERE id = ?`).get(resourceId) as Pick<ResourceRow, "state" | "attempts" | "lease_until"> | undefined;
+        assertSnapshotLease(resourceId, row, opts.leaseFence);
+      }
+      return this.writeSnapshot(resourceId, record, opts);
+    }).immediate();
+  }
+
+  /** All snapshot writes participate in the surrounding write transaction. */
+  private writeSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): number {
+    record = redactValue({ ...record, relationships: record.relationships.filter(r => !credentialBearingUrl(r.target)) }).value;
+    const snap = this.db
+      .prepare(`INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null);
+    const sid = Number(snap.lastInsertRowid);
+    const ins = this.db.prepare(`INSERT INTO observations (resource_id, snapshot_id, category, field, value_json, value_text, original, status, evidence_type, scope, method, extractor, evidence, sensitivity, masked, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const f of record.fields) ins.run(resourceId, sid, f.category, f.field, JSON.stringify(f.value), valueText(f.value), f.original ?? null, f.status, f.evidenceType, f.scope, f.method, f.extractor, f.evidence ?? null, f.sensitivity ?? null, f.masked ? 1 : 0, f.observedAt);
+    const relIns = this.db.prepare(`INSERT INTO relationships (source_id, target_url, target_id, type, purpose, scope, evidence, method, status, observed_at)
+      VALUES (?, ?, (SELECT id FROM resources WHERE url = ?), ?, NULL, 'resource', ?, ?, ?, ?)
+      ON CONFLICT(source_id, target_url, type) DO UPDATE SET evidence = excluded.evidence, observed_at = excluded.observed_at, target_id = COALESCE(relationships.target_id, excluded.target_id)`);
+    for (const r of record.relationships) relIns.run(resourceId, r.target, r.target, r.type, r.evidence, r.method, r.status, record.fetchedAt);
+    const old = this.db.prepare(`SELECT id FROM snapshots WHERE resource_id = ? ORDER BY id DESC LIMIT -1 OFFSET ?`).all(resourceId, SYSTEM_RETENTION.snapshotsPerResource) as Array<{ id: number }>;
+    for (const o of old) this.db.prepare(`DELETE FROM snapshots WHERE id = ?`).run(o.id);
+    this.db.prepare(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = ?) WHERE id = ?`).run(resourceId, resourceId);
+    this.db.prepare(`DELETE FROM corpus_fts WHERE rowid = ?`).run(resourceId);
+    if (opts.index) this.db.prepare(`INSERT INTO corpus_fts (rowid, title, description, meta, body, url) VALUES (?, ?, ?, ?, ?, ?)`).run(resourceId, redactDiagnostic(redactSecrets(record.title ?? "").text).text, redactDiagnostic(redactSecrets(record.description ?? "").text).text, redactDiagnostic(redactSecrets(metaText(record)).text).text, redactForIndex(opts.text, TEXT_EXCERPT), record.finalUrl);
+    return sid;
   }
 
   async linkDuplicates(resourceId: number, contentHash: string): Promise<number | null> {
@@ -430,7 +514,7 @@ export class SqliteCorpus implements Corpus {
   }
 
   async event(resourceId: number | null, type: string, detail?: string): Promise<void> {
-    this.db.prepare(`INSERT INTO events (ts, resource_id, type, detail) VALUES (?, ?, ?, ?)`).run(new Date().toISOString(), resourceId, type, detail?.slice(0, 500) ?? null);
+    this.db.prepare(`INSERT INTO events (ts, resource_id, type, detail) VALUES (?, ?, ?, ?)`).run(new Date().toISOString(), resourceId, type, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500)) ?? null);
   }
 
   async eventsFor(resourceId: number, limit = 50) {
@@ -449,7 +533,7 @@ export class SqliteCorpus implements Corpus {
 
   async recordSourceRun(id: string, count: number, error: string | null, now: number): Promise<void> {
     this.db.prepare(`INSERT INTO sources (id, last_run_at, last_count, last_error, runs) VALUES (?, ?, ?, ?, 1)
-      ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, last_count = excluded.last_count, last_error = excluded.last_error, runs = runs + 1`).run(id, now, count, error);
+      ON CONFLICT(id) DO UPDATE SET last_run_at = excluded.last_run_at, last_count = excluded.last_count, last_error = excluded.last_error, runs = runs + 1`).run(id, now, count, error == null ? null : redactDiagnostic(error).text);
   }
 
   async stats() {
@@ -631,7 +715,7 @@ export class SqliteCorpus implements Corpus {
 }
 
 export function toPattern(r: Record<string, unknown>): PatternStat {
-  return { key: String(r.key), host: String(r.host), fetched: Number(r.fetched), indexed: Number(r.indexed), failed: Number(r.failed), fieldsSum: Number(r.fields_sum), catsSum: Number(r.cats_sum), msSum: Number(r.ms_sum) };
+  return { key: String(r.key), host: String(r.host), fetched: Number(r.fetched), indexed: Number(r.indexed), failed: Number(r.failed), fieldsSum: Number(r.fields_sum), catsSum: Number(r.cats_sum), msSum: Number(r.ms_sum), ...(typeof r.last_at === "string" ? { lastAt: r.last_at } : {}) };
 }
 
 /** @deprecated name kept for older imports */

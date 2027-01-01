@@ -46,6 +46,18 @@ suite("search: title stage [postgres]", () => {
     expect(r.total).toBe(30);
     expect(r.totalIsLowerBound).toBe(true);
   });
+  it("repairs an earlier title-vector hole even when the old readiness marker exists", async () => {
+    const ids = await store.pool.query<{ id: string }>("SELECT MIN(resource_id) AS id FROM corpus_titles");
+    const id = ids.rows[0].id;
+    await store.pool.query("DELETE FROM data_migrations WHERE id = 'title-vectors-v2'");
+    await store.pool.query("INSERT INTO data_migrations (id, applied_at) VALUES ('title-vectors-v1', $1) ON CONFLICT DO NOTHING", [Date.now()]);
+    await store.pool.query("DELETE FROM corpus_titles WHERE resource_id=$1", [id]);
+    expect(await store.checkTitlesReady()).toBe(false);
+    await store.backfillTitles(2);
+    expect(await store.checkTitlesReady()).toBe(true);
+    expect((await store.pool.query("SELECT 1 FROM corpus_titles WHERE resource_id=$1", [id])).rowCount).toBe(1);
+    expect((await store.pool.query("SELECT 1 FROM corpus_docs d WHERE NOT EXISTS (SELECT 1 FROM corpus_titles t WHERE t.resource_id=d.resource_id)")).rowCount).toBe(0);
+  });
   it("falls back to the full ranking when titles do not give enough results", async () => {
     const r = await store.searchResources({ terms: ["mentions"], limit: 10, offset: 0 });
     expect(r.ms?.titleStage).toBe(0);

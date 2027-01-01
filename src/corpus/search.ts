@@ -4,7 +4,8 @@ import type { Corpus, LinkedResource, SearchCandidate } from "./types.js";
 import { isExcludedHost } from "./host-policy.js";
 import { deriveGeography } from "../geo/derive.js";
 
-const STOP = new Set("a an and are as at be by can do does for from has have how i in is it its me my of on or show that the their there these this to was what when where which who why will with find list about any all get tell give please".split(" "));
+import { questionTerms } from "./query-terms.js";
+export { questionTerms } from "./query-terms.js";
 
 /** Words in a question that point at specific metadata categories. */
 const CATEGORY_TERMS: Array<[RegExp, number[]]> = [
@@ -52,9 +53,6 @@ export interface CorpusSearchOptions {
   hosts?: string[];
 }
 
-export function questionTerms(q: string): string[] {
-  return [...new Set(q.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}\s.-]/gu, " ").split(/\s+/).map((t) => t.replace(/^[.-]+|[.-]+$/g, "")).filter((t) => t.length > 1 && !STOP.has(t)))].slice(0, 12);
-}
 
 const hayCache = new WeakMap<MetadataField, string>();
 function valueHay(f: MetadataField): string {

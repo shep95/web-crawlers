@@ -1,3 +1,4 @@
+import type { SnapshotLeaseFence, HostLeaseFence } from "./snapshot-lease.js";
 import type { CategoryCoverage, MetadataField, QualityReport, Relationship, ResourceRecord } from "../metadata/types.js";
 import type { LifecycleState } from "./lifecycle.js";
 import type { ResourceFacets } from "./facets.js";
@@ -32,6 +33,24 @@ export interface FrontierItem {
   relation?: string | null;
   anchor?: string | null;
   scope?: string | null;
+}
+
+/** Snapshot and derived coverage committed with fenced scheduling finalization. */
+export interface SnapshotPublication {
+  record: ResourceRecord;
+  text: string;
+  changedFields?: string[] | null;
+  index: boolean;
+  facets: ResourceFacets;
+  at: string;
+}
+
+/** Terminal lifecycle record committed with fenced scheduling finalization. */
+export interface FinishLifecycle {
+  from: LifecycleState;
+  to: LifecycleState;
+  reason: string | null;
+  detail: string | null;
 }
 
 export interface ResourceRow {
@@ -163,22 +182,26 @@ export interface Corpus {
   recoverLeases(now: number): Promise<number>;
   enqueue(items: FrontierItem[], now?: number): Promise<number>;
   hostStats(host: string): Promise<{ pages: number; enqueued: number }>;
+  /** Return zero counters for requested hosts not yet seen; batch queries are bounded. */
+  hostStatsBatch(hosts: readonly string[]): Promise<Map<string, { pages: number; enqueued: number }>>;
   frontierSize(): Promise<number>;
   dueCount(now: number): Promise<number>;
   /** Lease up to n due resources, at most one in flight per host across all workers. */
   lease(n: number, leaseMs: number, now: number, profile?: CrawlerProfile): Promise<ResourceRow[]>;
-  touchHost(host: string, delayMs: number, now: number): Promise<void>;
-  hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void>;
+  /** Extend a still-current claim; reject expired/replaced claims rather than revive them. */
+  renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number>;
+  touchHost(host: string, delayMs: number, now: number, fence?: HostLeaseFence): Promise<void>;
+  hostResult(host: string, ok: boolean, status: number | null, now: number, fence?: HostLeaseFence): Promise<void>;
   get(id: number): Promise<ResourceRow | undefined>;
   byUrl(url: string): Promise<ResourceRow | undefined>;
-  setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void>;
+  setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void>;
   /** Final state for this processing round; releases the host lease. */
-  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>): Promise<void>;
+  finish(id: number, state: ResourceState, dueAt: number, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void>;
 
   // evidence
   latestSnapshot(resourceId: number): Promise<{ id: number; content_hash: string | null; fetched_at: string } | undefined>;
   observationsFor(snapshotId: number): Promise<MetadataField[]>;
-  saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number>;
+  saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean; leaseFence?: SnapshotLeaseFence }): Promise<number>;
   linkDuplicates(resourceId: number, contentHash: string): Promise<number | null>;
   snapshotRecord(snapshotId: number): Promise<StoredRecord | null>;
   snapshots(resourceId: number): Promise<SnapshotRow[]>;
@@ -199,7 +222,7 @@ export interface Corpus {
    * applies it only if the row is still in `from` (compare-and-set), and records each step with a timestamp.
    * Throws IllegalTransitionError otherwise.
    */
-  transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason?: string | null, detail?: string | null, patch?: Partial<Omit<ResourceRow, "id">>): Promise<LifecycleState>;
+  transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason?: string | null, detail?: string | null, patch?: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<LifecycleState>;
   transitionsFor(resourceId: number, limit?: number): Promise<TransitionRow[]>;
   /** Store per-round derived facets (language, publication date, category/field-status breakdown). */
   setFacets(resourceId: number, facets: ResourceFacets, at: string): Promise<void>;
@@ -246,6 +269,8 @@ export interface PatternStat {
   fieldsSum: number;
   catsSum: number;
   msSum: number;
+  /** Time of last recorded pattern outcome; absent for older callers. */
+  lastAt?: string;
 }
 
 /** Specialised crawler roles; each can run as any number of replicas. */

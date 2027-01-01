@@ -1,3 +1,4 @@
+import { redactCredentialUrls } from "./url-privacy.js";
 /**
  * Credential / secret detection. Findings carry the type and location only:
  * secret values are never returned, logged or indexed — callers receive a
@@ -100,5 +101,5 @@ export function redactSecrets(text: string): { text: string; findings: SecretFin
 
 /** Redact secrets in a text excerpt before it is stored or indexed (scans a little past the cap so a secret cut by it is still caught). */
 export function redactForIndex(text: string, cap: number): string {
-  return redactSecrets(text.slice(0, cap + 2_000)).text.slice(0, cap);
+  return redactSecrets(redactCredentialUrls(text.slice(0, cap + 2_000)).text).text.slice(0, cap);
 }

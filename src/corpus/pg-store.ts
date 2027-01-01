@@ -1,10 +1,19 @@
+import { runMigrationTransaction } from "./migration-transaction.js";
+import { hostBatches, mergeHostStats, type HostStats } from "./host-stats.js";
+import { credentialBearingUrl } from "../text/url-privacy.js";
+import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
+import { renewalDeadline } from "./lease-renewal.js";
+import { assertSnapshotLease, LostLeaseError, type SnapshotLeaseFence, type HostLeaseFence } from "./snapshot-lease.js";
 import pg from "pg";
+import { withLeaseTransaction } from "./lease-transaction.js";
+import { pgTsQuery } from "./query-terms.js";
+export { pgTsQuery } from "./query-terms.js";
 import { isExcludedUrl } from "./host-policy.js";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import type { MetadataField, ResourceRecord } from "../metadata/types.js";
 import { LIFECYCLE_COLUMNS, coverageRows, metaText, recordBlob, rowToField, toPattern, valueText } from "./store.js";
-import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
+import { SYSTEM_RETENTION, TEXT_EXCERPT, profileBoostSql, type CrawlerProfile, type PatternStat, type Corpus, type FinishLifecycle, type SnapshotPublication, type FrontierItem, type LinkedResource, type ResourceRow, type ResourceState, type SearchCandidate, type SnapshotRow, type StoredRecord, type StoredText, type TransitionRow } from "./types.js";
 import { IllegalTransitionError, LEGACY_LIFECYCLE_SQL, LEGACY_REASON_SQL, LIFECYCLE_EXPR, assertTransition, canTransition, type LifecycleState } from "./lifecycle.js";
 import { facetsFromSnapshots, type ResourceFacets } from "./facets.js";
 import { PG_DIALECT, collectCoverage, type CoverageRaw } from "./coverage.js";
@@ -144,10 +153,7 @@ const n = (v: unknown) => (v === null || v === undefined ? (v as null) : Number(
 function toRow(r: Record<string, unknown>): ResourceRow {
   return { ...(r as unknown as ResourceRow), id: Number(r.id), parent_id: n(r.parent_id) as number | null, lease_until: n(r.lease_until) as number | null, due_at: Number(r.due_at), duplicate_of: n(r.duplicate_of) as number | null, priority: Number(r.priority) };
 }
-/** Terms → safe prefix tsquery (letters/digits only). */
-export function pgTsQuery(terms: string[]): string {
-  return terms.map((t) => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")).filter((t) => t.length > 1).map((t) => `${t}:*`).join(" | ");
-}
+
 
 export class PgCorpus implements Corpus {
   readonly backend = "postgres" as const;
@@ -170,38 +176,40 @@ export class PgCorpus implements Corpus {
     const c = new PgCorpus(pool);
     if (opts.migrate !== false) {
       // Advisory lock: concurrent replicas booting together run migrations once.
-      const client = await pool.connect();
       try {
-        await client.query("SELECT pg_advisory_lock(424242)");
-        await client.query(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`);
-        // The schema DDL takes exclusive table locks. Run it only when its text changed (recorded by hash):
-        // a restart then never competes with another replica's writes. When it must run, a deadlock or lock
-        // timeout against another replica's background work is retried instead of failing startup.
-        const schemaId = "schema:" + createHash("sha256").update(SCHEMA).digest("hex").slice(0, 16);
-        const applied = (await client.query(`SELECT 1 FROM data_migrations WHERE id = $1`, [schemaId])).rowCount === 1;
-        if (!applied) {
-          await client.query(`SET lock_timeout = '10s'`);
-          for (let attempt = 1; ; attempt++) {
-            try {
+        const client = await pool.connect();
+        try {
+          await client.query("SELECT pg_advisory_lock(424242)");
+          await client.query(`CREATE TABLE IF NOT EXISTS data_migrations (id TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`);
+          const schemaId = "schema:" + createHash("sha256").update(SCHEMA).digest("hex").slice(0, 16);
+          const applied = (await client.query(`SELECT 1 FROM data_migrations WHERE id = $1`, [schemaId])).rowCount === 1;
+          if (!applied) {
+            // DDL and its marker must become visible together. A failed lock attempt
+            // rolls back before retry, and SET LOCAL cannot leak to a pooled client.
+            await runMigrationTransaction(client, async () => {
+              await client.query(`SET LOCAL lock_timeout = '10s'`);
               await client.query(SCHEMA);
-              break;
-            } catch (err) {
-              const code = (err as { code?: string }).code;
-              if ((code !== "40P01" && code !== "55P03") || attempt >= 8) throw err;
-              await new Promise((resolve) => setTimeout(resolve, 250 * attempt + Math.floor(Math.random() * 250)));
-            }
+              await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [schemaId, Date.now()]);
+            }, { retryLocks: true });
           }
-          await client.query(`RESET lock_timeout`);
-          await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [schemaId, Date.now()]);
+          await runMigrationTransaction(client, async () => {
+            const now = Date.now();
+            const fresh = await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('content-text-v1', $1) ON CONFLICT (id) DO NOTHING RETURNING id`, [now]);
+            if (fresh.rowCount) await client.query(`UPDATE resources SET due_at = $1 + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`, [now]);
+            // This marker denotes lifecycle schema readiness, not completed backfill.
+            await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', $1) ON CONFLICT (id) DO NOTHING`, [now]);
+          }, { retryLocks: true });
+        } finally {
+          // If unlocking fails, destroy this connection rather than return a session
+          // that could still own the advisory lock.
+          let unlockError: Error | undefined;
+          try { await client.query("SELECT pg_advisory_unlock(424242)"); }
+          catch (err) { unlockError = err instanceof Error ? err : new Error(String(err)); }
+          client.release(unlockError);
         }
-        const fresh = await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('content-text-v1', $1) ON CONFLICT (id) DO NOTHING RETURNING id`, [Date.now()]);
-        if (fresh.rowCount) await client.query(`UPDATE resources SET due_at = $1 + (id % 1440) * 60000 WHERE state = 'indexed' AND kind = 'webpage' AND duplicate_of IS NULL`, [Date.now()]);
-        // "lifecycle-v1": columns are added above; existing rows get their lifecycle from the legacy state in
-        // background batches (backfill), and every query reads COALESCE(lifecycle, <legacy mapping>) meanwhile.
-        await client.query(`INSERT INTO data_migrations (id, applied_at) VALUES ('lifecycle-v1', $1) ON CONFLICT (id) DO NOTHING`, [Date.now()]);
-      } finally {
-        await client.query("SELECT pg_advisory_unlock(424242)").catch(() => undefined);
-        client.release();
+      } catch (err) {
+        await pool.end().catch(() => undefined);
+        throw err;
       }
     }
     if (opts.migrate !== false) void c.backfillRankVectors().then(() => c.backfillTitles()).then(() => c.backfill()).then(() => c.pruneSnapshotHistory());
@@ -252,18 +260,19 @@ export class PgCorpus implements Corpus {
     return deleted;
   }
 
-  /** True once every indexed document has a title vector ("title-vectors-v1" recorded); searches then rank title matches first. */
+  /** True once every indexed document has a title vector ("title-vectors-v2" recorded); searches then rank title matches first. */
   titlesReady = false;
   async checkTitlesReady(): Promise<boolean> {
     try {
-      this.titlesReady = (await this.q(`SELECT 1 FROM data_migrations WHERE id = 'title-vectors-v1'`)).rowCount === 1;
+      this.titlesReady = (await this.q(`SELECT 1 FROM data_migrations WHERE id = 'title-vectors-v2'`)).rowCount === 1;
     } catch {
       this.titlesReady = false;
     }
     return this.titlesReady;
   }
-  /** Copies title vectors for documents indexed before corpus_titles existed: id order, 2000 at a time, resumable. */
+  /** Repairs all missing title vector rows, including holes before the highest existing ID. */
   async backfillTitles(batch = 2000): Promise<number> {
+    if (!Number.isSafeInteger(batch) || batch < 1 || batch > 10_000) throw new RangeError("invalid title-vector batch size");
     let total = 0;
     try {
       // A previous release built idx_docs_title_tsv concurrently; a build cancelled by a redeploy leaves an
@@ -272,23 +281,37 @@ export class PgCorpus implements Corpus {
         await this.q(`DROP INDEX CONCURRENTLY IF EXISTS idx_docs_title_tsv`).catch(() => undefined);
       }
       if (await this.checkTitlesReady()) return 0;
-      let after = Number((await this.q<{ m: string | null }>(`SELECT MAX(resource_id) m FROM corpus_titles`)).rows[0].m ?? 0);
+      // Begin at zero on every repair pass: the previous MAX(title id) cursor could
+      // skip holes created by concurrent writes or an interrupted bootstrap.
+      let after = "0";
       for (;;) {
-        const r = await this.q<{ m: string | null; n: string }>(
-          `WITH b AS (SELECT resource_id, title FROM corpus_docs WHERE resource_id > $1 ORDER BY resource_id LIMIT $2),
-                ins AS (INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM b ON CONFLICT (resource_id) DO NOTHING)
-           SELECT MAX(resource_id) m, COUNT(*) n FROM b`,
+        const r = await this.q<{ m: string | null; n: string; inserted: string }>(
+          `WITH b AS (
+              SELECT d.resource_id, d.title FROM corpus_docs d
+              WHERE d.resource_id > $1 AND NOT EXISTS (SELECT 1 FROM corpus_titles t WHERE t.resource_id = d.resource_id)
+              ORDER BY d.resource_id LIMIT $2 FOR UPDATE OF d
+            ), ins AS (
+              INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM b
+              ON CONFLICT (resource_id) DO NOTHING RETURNING resource_id
+            )
+            SELECT MAX(resource_id) m, COUNT(*) n, (SELECT COUNT(*) FROM ins) inserted FROM b`,
           [after, batch],
         );
-        const n = Number(r.rows[0].n);
-        if (!n) break;
-        total += n;
-        after = Number(r.rows[0].m);
+        if (!Number(r.rows[0].n)) break;
+        total += Number(r.rows[0].inserted);
+        // Keep PostgreSQL BIGINT cursors exact even above JS's safe integer range.
+        after = String(r.rows[0].m);
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
-      await this.q(`INSERT INTO data_migrations (id, applied_at) VALUES ('title-vectors-v1', $1) ON CONFLICT (id) DO NOTHING`, [Date.now()]);
-      this.titlesReady = true;
-      await this.event(null, "title_vectors_backfilled", `${total} documents`);
+      // Publish readiness only after inspecting the complete document set, not after
+      // reaching the end of one cursor. If a legacy writer created a new hole, keep
+      // full search enabled and retry repair on the next backfill invocation.
+      await this.q(`INSERT INTO data_migrations (id, applied_at)
+        SELECT 'title-vectors-v2', $1 WHERE NOT EXISTS (
+          SELECT 1 FROM corpus_docs d WHERE NOT EXISTS (SELECT 1 FROM corpus_titles t WHERE t.resource_id = d.resource_id)
+        ) ON CONFLICT (id) DO NOTHING`, [Date.now()]);
+      const ready = await this.checkTitlesReady();
+      await this.event(null, ready ? "title_vectors_backfilled" : "title_vectors_pending", `${total} missing vectors restored`);
     } catch (err) {
       await this.event(null, "title_vectors_backfill_failed", (err as Error).message.slice(0, 200)).catch(() => undefined);
     }
@@ -338,7 +361,7 @@ export class PgCorpus implements Corpus {
   }
 
   async enqueue(items: FrontierItem[], now = Date.now()): Promise<number> {
-    items = items.filter((i) => !isExcludedUrl(i.url));
+    items = items.filter((i) => !isExcludedUrl(i.url) && !credentialBearingUrl(i.url)).map(i => ({ ...i, ...(i.anchor ? { anchor: redactDiagnostic(i.anchor).text } : {}) }));
     if (!items.length) return 0;
     const ts = new Date(now).toISOString();
     const uniq = [...new Map(items.map((i) => [i.url, i])).values()];
@@ -384,6 +407,15 @@ export class PgCorpus implements Corpus {
     return r.rows[0] ?? { pages: 0, enqueued: 0 };
   }
 
+  async hostStatsBatch(hosts: readonly string[]): Promise<Map<string, HostStats>> {
+    const out = new Map<string, HostStats>();
+    for (const batch of hostBatches(hosts)) {
+      const r = await this.q<HostStats & { host: string }>(`SELECT host, pages, enqueued FROM hosts WHERE host = ANY($1::text[])`, [batch]);
+      mergeHostStats(out, batch, r.rows);
+    }
+    return out;
+  }
+
   async frontierSize(): Promise<number> {
     return Number((await this.q<{ n: string }>(`SELECT COUNT(*) n FROM resources WHERE state='queued'`)).rows[0].n);
   }
@@ -411,44 +443,109 @@ export class PgCorpus implements Corpus {
       const host = c.host as string;
       if (tried.has(host)) continue;
       tried.add(host);
-      // Atomic host claim: exactly one worker (in any replica) wins this host.
-      const claim = await this.q(`UPDATE hosts SET leased_until = $2 WHERE host = $1 AND leased_until <= $3 RETURNING host`, [host, now + leaseMs, now]);
-      if (!claim.rowCount) continue;
-      const ts = new Date().toISOString();
-      const got = await this.q(
-        `WITH prev AS (SELECT id, state AS previous_state, ${LIFECYCLE_EXPR} AS prev_lc FROM resources WHERE id = $1 FOR UPDATE)
-         UPDATE resources r SET state='leased', lease_until=$2, attempts=r.attempts+1, lifecycle='leased', lifecycle_at=$3,
-           lifecycle_reason = CASE WHEN prev.previous_state = 'queued' THEN 'new' ELSE 'revisit' END
-         FROM prev WHERE r.id = prev.id AND r.state IN ('queued','indexed','unavailable')
-           AND prev.prev_lc IN (${(["discovered", "scheduled", "indexed", "superseded", "restricted", "skipped", "unavailable", "failed_retryable", "permanently_failed"] as const).filter((s) => canTransition(s, "leased")).map((s) => `'${s}'`).join(",")})
-         RETURNING r.*, prev.previous_state, prev.prev_lc`,
-        [c.id, now + leaseMs, ts],
-      );
-      if (got.rowCount) await this.q(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason) VALUES ($1, $2, $3, 'leased', $4)`, [c.id, ts, got.rows[0].prev_lc, got.rows[0].lifecycle_reason]);
-      if (!got.rowCount) {
-        await this.q(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host]);
-        continue;
+      // Host and resource acquisition plus the audit record must succeed atomically.
+      // Recheck candidate eligibility and politeness inside the transaction: selection
+      // was optimistic and another worker may have changed either row.
+      try {
+        const client = await this.pool.connect();
+        try {
+          const leased = await withLeaseTransaction(client, async () => {
+            const claim = await client.query(
+              `UPDATE hosts h SET leased_until = $2
+               WHERE h.host = $1 AND h.leased_until <= $3 AND h.next_allowed_at <= $3
+                 AND NOT EXISTS (SELECT 1 FROM resources active WHERE active.host = h.host
+                   AND active.state = 'leased' AND active.lease_until > $3)
+               RETURNING h.host`, [host, now + leaseMs, now],
+            );
+            if (!claim.rowCount) return null;
+            const ts = new Date().toISOString();
+            const got = await client.query(
+              `WITH prev AS (SELECT id, state AS previous_state, ${LIFECYCLE_EXPR} AS prev_lc FROM resources WHERE id = $1 FOR UPDATE)
+               UPDATE resources r SET state='leased', lease_until=$2, attempts=r.attempts+1, lifecycle='leased', lifecycle_at=$3,
+                 lifecycle_reason = CASE WHEN prev.previous_state = 'queued' THEN 'new' ELSE 'revisit' END
+               FROM prev WHERE r.id = prev.id AND r.host = $5 AND r.due_at <= $4
+                 AND r.state IN ${profile === "refresh" ? "('indexed','unavailable')" : "('queued','indexed','unavailable')"}
+                 AND prev.prev_lc IN (${(["discovered", "scheduled", "indexed", "superseded", "restricted", "skipped", "unavailable", "failed_retryable", "permanently_failed"] as const).filter((s) => canTransition(s, "leased")).map((s) => `'${s}'`).join(",")})
+               RETURNING r.*, prev.previous_state, prev.prev_lc`,
+              [c.id, now + leaseMs, ts, now, host],
+            );
+            if (!got.rowCount) return null; // rolls back provisional host claim
+            await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason) VALUES ($1, $2, $3, 'leased', $4)`, [c.id, ts, got.rows[0].prev_lc, got.rows[0].lifecycle_reason]);
+            return toRow(got.rows[0]);
+          });
+          if (leased) picked.push(leased);
+        } finally {
+          client.release();
+        }
+      } catch (err) {
+        // Do not strand earlier successful claims in this batch when a later
+        // candidate fails. If none succeeded, let the caller handle the failure.
+        if (!picked.length) throw err;
+        await this.event(null, "lease_batch_partial", String((err as Error).message ?? err).slice(0, 300)).catch(() => undefined);
+        break;
       }
-      picked.push(toRow(got.rows[0]));
     }
     return picked;
   }
 
-  async touchHost(host: string, delayMs: number, now: number): Promise<void> {
-    await this.q(`UPDATE hosts SET next_allowed_at = $2, crawl_delay_ms = $3 WHERE host = $1`, [host, now + delayMs, delayMs]);
+  async renewLease(id: number, fence: SnapshotLeaseFence, leaseMs: number): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Match acquisition order: host first, then resource, to avoid deadlocks.
+      const host = (await client.query<{ host: string; leased_until: string }>(`SELECT h.host, h.leased_until FROM hosts h JOIN resources r ON r.host = h.host WHERE r.id = $1 FOR UPDATE OF h`, [id])).rows[0];
+      if (!host) throw new LostLeaseError(id);
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null }>(`SELECT host, state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if (!row || row.host !== host.host) throw new LostLeaseError(id);
+      const next = renewalDeadline(id, row, fence, leaseMs, host.leased_until);
+      await client.query(`UPDATE resources SET lease_until = $2 WHERE id = $1`, [id, next]);
+      await client.query(`UPDATE hosts SET leased_until = $2 WHERE host = $1`, [host.host, next]);
+      await client.query("COMMIT");
+      return next;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
-  async hostResult(host: string, ok: boolean, status: number | null, now: number): Promise<void> {
-    if (ok) {
-      await this.q(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = $2 WHERE host = $1`, [host, status]);
-      return;
+  private async mutateHost(host: string, fence: HostLeaseFence | undefined, mutate: (executor: pg.Pool | pg.PoolClient) => Promise<unknown>): Promise<void> {
+    if (!fence) { await mutate(this.pool); return; }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const h = (await client.query<{ leased_until: string }>(`SELECT leased_until FROM hosts WHERE host = $1 FOR UPDATE`, [host])).rows[0];
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null }>(`SELECT host, state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [fence.resourceId])).rows[0];
+      assertSnapshotLease(fence.resourceId, row, fence);
+      if (!h || !row || row.host !== host || Number(row.lease_until) !== Number(h.leased_until)) throw new LostLeaseError(fence.resourceId);
+      await mutate(client);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
-    await this.q(
-      `UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = $2,
-         next_allowed_at = CASE WHEN consecutive_failures + 1 >= 3 THEN $3 + LEAST(21600000, 60000 * POWER(2, consecutive_failures - 2))::bigint ELSE next_allowed_at END
-       WHERE host = $1`,
-      [host, status, now],
-    );
+  }
+
+  async touchHost(host: string, delayMs: number, now: number, fence?: HostLeaseFence): Promise<void> {
+    await this.mutateHost(host, fence, executor => executor.query(`UPDATE hosts SET next_allowed_at = $2, crawl_delay_ms = $3 WHERE host = $1`, [host, now + delayMs, delayMs]));
+  }
+
+  async hostResult(host: string, ok: boolean, status: number | null, now: number, fence?: HostLeaseFence): Promise<void> {
+    await this.mutateHost(host, fence, async executor => {
+      if (ok) {
+        await executor.query(`UPDATE hosts SET pages = pages + 1, consecutive_failures = 0, last_status = $2 WHERE host = $1`, [host, status]);
+        return;
+      }
+      await executor.query(
+        `UPDATE hosts SET consecutive_failures = consecutive_failures + 1, last_status = $2,
+           next_allowed_at = CASE WHEN consecutive_failures + 1 >= 3 THEN $3 + LEAST(21600000, 60000 * POWER(2, consecutive_failures - 2))::bigint ELSE next_allowed_at END
+         WHERE host = $1`,
+        [host, status, now],
+      );
+    });
   }
 
   async get(id: number) {
@@ -461,35 +558,95 @@ export class PgCorpus implements Corpus {
     return r.rows[0] ? toRow(r.rows[0]) : undefined;
   }
 
-  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>): Promise<void> {
+  async setStage(id: number, patch: Partial<Omit<ResourceRow, "id">>, fence?: SnapshotLeaseFence): Promise<void> {
     const keys = Object.keys(patch).filter((k) => /^[a-z_]+$/.test(k));
     if (!keys.length) return;
-    await this.q(`UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
+    const mutate = (executor: pg.Pool | pg.PoolClient) => executor.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map((k) => (patch as Record<string, unknown>)[k])]);
+    if (!fence) { await mutate(this.pool); return; }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const row = (await client.query<{ state: string; attempts: number; lease_until: string | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      assertSnapshotLease(id, row, fence);
+      await mutate(client);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
-  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<void> {
-    await this.setStage(id, { ...patch, state, due_at: dueAt, lease_until: null });
-    await this.q(`UPDATE hosts SET leased_until = 0 WHERE host = (SELECT host FROM resources WHERE id = $1)`, [id]);
+  async finish(id: number, state: ResourceState, dueAt: number, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence, completion?: FinishLifecycle, publication?: SnapshotPublication): Promise<void> {
+    if ((completion || publication) && !fence) throw new Error("terminal lifecycle/publication requires a claim fence");
+    if (publication && !completion) throw new Error("publication requires terminal lifecycle");
+    const final = { ...patch, state, due_at: dueAt, lease_until: null };
+    const ts = new Date().toISOString();
+    if (completion) {
+      assertTransition(completion.from, completion.to, id);
+      Object.assign(final, { lifecycle: completion.to, lifecycle_at: ts, lifecycle_reason: completion.reason });
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const host = (await client.query<{ host: string; leased_until: string }>(`SELECT h.host, h.leased_until FROM hosts h JOIN resources r ON r.host = h.host WHERE r.id = $1 FOR UPDATE OF h`, [id])).rows[0];
+      const row = (await client.query<{ host: string; state: string; attempts: number; lease_until: string | null; lc: string }>(`SELECT host, state, attempts, lease_until, ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if (fence) {
+        assertSnapshotLease(id, row, fence);
+        if (!host || !row || row.host !== host.host || Number(row.lease_until) !== Number(host.leased_until)) throw new LostLeaseError(id);
+      }
+      if (completion && row?.lc !== completion.from) throw new IllegalTransitionError(row?.lc ?? null, completion.to, id, "terminal lifecycle changed");
+      if (publication) await this.writeSnapshot(client, id, publication.record, publication);
+      const keys = Object.keys(final).filter((k) => /^[a-z_]+$/.test(k));
+      await client.query(`UPDATE resources SET ${keys.map((k, i) => `${k} = ${i + 2}`).join(", ")} WHERE id = $1`, [id, ...keys.map(k => (final as Record<string, unknown>)[k])]);
+      if (publication) await this.writeFacets(id, publication.facets, publication.at, false, client);
+      if (completion) await client.query(`INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail) VALUES ($1,$2,$3,$4,$5,$6)`, [id, ts, completion.from, completion.to, completion.reason, (completion.detail == null ? null : redactDiagnostic(completion.detail).text.slice(0, 500))?.replace(/\u0000/g, "") ?? null]);
+      if (host && row && row.host === host.host) await client.query(`UPDATE hosts SET leased_until = 0 WHERE host = $1`, [host.host]);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
-  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}): Promise<LifecycleState> {
+  async transition(id: number, from: LifecycleState, path: LifecycleState | LifecycleState[], reason: string | null = null, detail: string | null = null, patch: Partial<Omit<ResourceRow, "id">> = {}, fence?: SnapshotLeaseFence): Promise<LifecycleState> {
     const steps = typeof path === "string" ? [path] : path;
     const to = assertTransition(from, steps, id);
     const ts = new Date().toISOString();
     const keys = Object.keys(patch).filter((k) => /^[a-z_]+$/.test(k) && !k.startsWith("lifecycle"));
-    // Compare-and-set + stage columns + history in one statement: nothing is recorded unless the row was really in `from`.
-    const r = await this.q(
-      `WITH upd AS (UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 8}, `).join("")}lifecycle = $3, lifecycle_at = $4, lifecycle_reason = $5 WHERE id = $1 AND ${LIFECYCLE_EXPR} = $2 RETURNING id)
-       INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
-       SELECT upd.id, $4, s.from_state, s.to_state, $5, $6 FROM upd, json_to_recordset($7::json) AS s(from_state text, to_state text, ord int) ORDER BY s.ord
-       RETURNING id`,
-      [id, from, to, ts, reason, detail?.slice(0, 500).replace(/\u0000/g, "") ?? null, JSON.stringify(steps.map((s, i) => ({ from_state: i ? steps[i - 1] : from, to_state: s, ord: i }))), ...keys.map((k) => (patch as Record<string, unknown>)[k])],
-    );
-    if (!r.rowCount) {
-      const cur = (await this.q<{ lc: string }>(`SELECT ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1`, [id])).rows[0];
-      throw new IllegalTransitionError(cur?.lc ?? null, steps[0], id, cur ? `row is in ${cur.lc}, expected ${from}` : "no such resource");
+    const execute = async (executor: pg.Pool | pg.PoolClient): Promise<LifecycleState> => {
+      // Compare-and-set + stage columns + history in one statement: nothing is recorded unless the row was really in `from`.
+      const r = await executor.query(
+        `WITH upd AS (UPDATE resources SET ${keys.map((k, i) => `${k} = $${i + 8}, `).join("")}lifecycle = $3, lifecycle_at = $4, lifecycle_reason = $5 WHERE id = $1 AND ${LIFECYCLE_EXPR} = $2 RETURNING id)
+         INSERT INTO transitions (resource_id, ts, from_state, to_state, reason, detail)
+         SELECT upd.id, $4, s.from_state, s.to_state, $5, $6 FROM upd, json_to_recordset($7::json) AS s(from_state text, to_state text, ord int) ORDER BY s.ord
+         RETURNING id`,
+        [id, from, to, ts, reason, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500))?.replace(/\u0000/g, "") ?? null, JSON.stringify(steps.map((s, i) => ({ from_state: i ? steps[i - 1] : from, to_state: s, ord: i }))), ...keys.map((k) => (patch as Record<string, unknown>)[k])],
+      );
+      if (!r.rowCount) {
+        const cur = (await executor.query<{ lc: string }>(`SELECT ${LIFECYCLE_EXPR} AS lc FROM resources WHERE id = $1`, [id])).rows[0];
+        throw new IllegalTransitionError(cur?.lc ?? null, steps[0], id, cur ? `row is in ${cur.lc}, expected ${from}` : "no such resource");
+      }
+      return to;
+    };
+    if (!fence) return execute(this.pool);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const row = (await client.query<{ state: string; attempts: number; lease_until: string | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      assertSnapshotLease(id, row, fence);
+      const result = await execute(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
     }
-    return to;
   }
 
   async transitionsFor(resourceId: number, limit = 100): Promise<TransitionRow[]> {
@@ -501,9 +658,9 @@ export class PgCorpus implements Corpus {
     await this.writeFacets(resourceId, facets, at, false);
   }
 
-  private async writeFacets(resourceId: number, facets: ResourceFacets, at: string, onlyIfUnmeasured: boolean): Promise<void> {
+  private async writeFacets(resourceId: number, facets: ResourceFacets, at: string, onlyIfUnmeasured: boolean, executor: pg.Pool | pg.PoolClient = this.pool): Promise<void> {
     const rows = coverageRows(facets).map((c) => ({ c: c.category, s: c.state, f: c.fields, o: c.byStatus.observed, sd: c.byStatus.source_declared, co: c.byStatus.corroborated, i: c.byStatus.inferred, ct: c.byStatus.contradicted, x: c.byStatus.extraction_failed }));
-    await this.q(
+    await executor.query(
       `WITH upd AS (UPDATE resources SET language = $2, published_at = $3, categories_observed = $4, mime = COALESCE($5, mime), facets_at = $6 WHERE id = $1${onlyIfUnmeasured ? " AND facets_at IS NULL" : ""} RETURNING id)
        INSERT INTO resource_coverage (resource_id, category, state, fields, observed, source_declared, corroborated, inferred, contradicted, extraction_failed)
        SELECT upd.id, x.c, x.s, x.f, x.o, x.sd, x.co, x.i, x.ct, x.x FROM upd, json_to_recordset($7::json) AS x(c smallint, s text, f int, o int, sd int, co int, i int, ct int, x int)
@@ -512,7 +669,7 @@ export class PgCorpus implements Corpus {
       [resourceId, facets.language, facets.published_at, facets.categories_observed, facets.mime, at, JSON.stringify(rows)],
     );
     // Categories that dropped out (now not_applicable / no fields) since the previous round.
-    if (!onlyIfUnmeasured) await this.q(`DELETE FROM resource_coverage WHERE resource_id = $1 AND NOT (category = ANY($2::smallint[]))`, [resourceId, rows.map((r) => r.c)]);
+    if (!onlyIfUnmeasured) await executor.query(`DELETE FROM resource_coverage WHERE resource_id = $1 AND NOT (category = ANY($2::smallint[]))`, [resourceId, rows.map((r) => r.c)]);
   }
 
   async coverageRaw(now: number): Promise<CoverageRaw> {
@@ -587,46 +744,15 @@ export class PgCorpus implements Corpus {
     return (await this.q(`SELECT * FROM observations WHERE snapshot_id = $1 ORDER BY category, id`, [snapshotId])).rows.map(rowToField);
   }
 
-  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+  async saveSnapshot(resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean; leaseFence?: SnapshotLeaseFence }): Promise<number> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const snap = await client.query<{ id: string }>(
-        `INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
-        [resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null],
-      );
-      const sid = Number(snap.rows[0].id);
-      if (record.fields.length) {
-        await client.query(
-          `INSERT INTO observations (resource_id, snapshot_id, category, field, value_json, value_text, original, status, evidence_type, scope, method, extractor, evidence, sensitivity, masked, observed_at)
-           SELECT $1, $2, x.category, x.field, x.value_json, x.value_text, x.original, x.status, x.evidence_type, x.scope, x.method, x.extractor, x.evidence, x.sensitivity, x.masked, x.observed_at
-           FROM json_to_recordset($3::json) AS x(category smallint, field text, value_json text, value_text text, original text, status text, evidence_type text, scope text, method text, extractor text, evidence text, sensitivity text, masked boolean, observed_at text)`,
-          [resourceId, sid, JSON.stringify(record.fields.map((f) => ({ category: f.category, field: f.field, value_json: JSON.stringify(f.value), value_text: valueText(f.value), original: f.original ?? null, status: f.status, evidence_type: f.evidenceType, scope: f.scope, method: f.method, extractor: f.extractor, evidence: f.evidence ?? null, sensitivity: f.sensitivity ?? null, masked: Boolean(f.masked), observed_at: f.observedAt })))],
-        );
+      if (opts.leaseFence) {
+        const claim = await client.query<{ state: string; attempts: number; lease_until: string | number | null }>(`SELECT state, attempts, lease_until FROM resources WHERE id = $1 FOR UPDATE`, [resourceId]);
+        assertSnapshotLease(resourceId, claim.rows[0], opts.leaseFence);
       }
-      if (record.relationships.length) {
-        await client.query(
-          `INSERT INTO relationships (source_id, target_url, target_id, type, purpose, scope, evidence, method, status, observed_at)
-           SELECT $1, x.target, (SELECT id FROM resources WHERE url = x.target), x.type, NULL, 'resource', x.evidence, x.method, x.status, $2
-           FROM json_to_recordset($3::json) AS x(target text, type text, evidence text, method text, status text)
-           ON CONFLICT (source_id, target_url, type) DO UPDATE SET evidence = EXCLUDED.evidence, observed_at = EXCLUDED.observed_at, target_id = COALESCE(relationships.target_id, EXCLUDED.target_id)`,
-          [resourceId, record.fetchedAt, JSON.stringify(record.relationships.map((r) => ({ target: r.target, type: r.type, evidence: r.evidence, method: r.method, status: r.status })))],
-        );
-      }
-      await client.query(`DELETE FROM snapshots WHERE resource_id = $1 AND id NOT IN (SELECT id FROM snapshots WHERE resource_id = $1 ORDER BY id DESC LIMIT $2)`, [resourceId, SYSTEM_RETENTION.snapshotsPerResource]);
-      await client.query(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = $1) WHERE id = $1`, [resourceId]);
-      if (opts.index) {
-        await client.query(
-          `INSERT INTO corpus_docs (resource_id, title, description, meta, body, url) VALUES ($1,$2,$3,$4,$5,$6)
-           ON CONFLICT (resource_id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, meta = EXCLUDED.meta, body = EXCLUDED.body, url = EXCLUDED.url`,
-          [resourceId, redactSecrets(record.title ?? "").text, redactSecrets(record.description ?? "").text, redactSecrets(metaText(record)).text, redactForIndex(opts.text, TEXT_EXCERPT).replace(/\u0000/g, ""), record.finalUrl],
-        );
-        await client.query(`UPDATE corpus_docs SET rank_tsv = ${RANK_TSV} WHERE resource_id = $1`, [resourceId]);
-        await client.query(`INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM corpus_docs WHERE resource_id = $1 ON CONFLICT (resource_id) DO UPDATE SET tsv = EXCLUDED.tsv`, [resourceId]);
-      } else {
-        await client.query(`DELETE FROM corpus_docs WHERE resource_id = $1`, [resourceId]);
-        await client.query(`DELETE FROM corpus_titles WHERE resource_id = $1`, [resourceId]);
-      }
+      const sid = await this.writeSnapshot(client, resourceId, record, opts);
       await client.query("COMMIT");
       return sid;
     } catch (err) {
@@ -637,13 +763,55 @@ export class PgCorpus implements Corpus {
     }
   }
 
+  /** Does not acquire or commit a transaction; callers own the locked connection. */
+  private async writeSnapshot(client: pg.PoolClient, resourceId: number, record: ResourceRecord, opts: { text: string; changedFields?: string[] | null; index: boolean }): Promise<number> {
+    record = redactValue({ ...record, relationships: record.relationships.filter(r => !credentialBearingUrl(r.target)) }).value;
+    const snap = await client.query<{ id: string }>(
+      `INSERT INTO snapshots (resource_id, fetched_at, http_status, final_url, content_hash, bytes, kind, mime, title, record_gz, changed_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+      [resourceId, record.fetchedAt, record.httpStatus, record.finalUrl, record.contentHash, record.bytes, record.kind, record.mimeType, record.title, recordBlob(record), opts.changedFields ? JSON.stringify(opts.changedFields) : null],
+    );
+    const sid = Number(snap.rows[0].id);
+    if (record.fields.length) {
+      await client.query(
+        `INSERT INTO observations (resource_id, snapshot_id, category, field, value_json, value_text, original, status, evidence_type, scope, method, extractor, evidence, sensitivity, masked, observed_at)
+         SELECT $1, $2, x.category, x.field, x.value_json, x.value_text, x.original, x.status, x.evidence_type, x.scope, x.method, x.extractor, x.evidence, x.sensitivity, x.masked, x.observed_at
+         FROM json_to_recordset($3::json) AS x(category smallint, field text, value_json text, value_text text, original text, status text, evidence_type text, scope text, method text, extractor text, evidence text, sensitivity text, masked boolean, observed_at text)`,
+        [resourceId, sid, JSON.stringify(record.fields.map((f) => ({ category: f.category, field: f.field, value_json: JSON.stringify(f.value), value_text: valueText(f.value), original: f.original ?? null, status: f.status, evidence_type: f.evidenceType, scope: f.scope, method: f.method, extractor: f.extractor, evidence: f.evidence ?? null, sensitivity: f.sensitivity ?? null, masked: Boolean(f.masked), observed_at: f.observedAt })))],
+      );
+    }
+    if (record.relationships.length) {
+      await client.query(
+        `INSERT INTO relationships (source_id, target_url, target_id, type, purpose, scope, evidence, method, status, observed_at)
+         SELECT $1, x.target, (SELECT id FROM resources WHERE url = x.target), x.type, NULL, 'resource', x.evidence, x.method, x.status, $2
+         FROM json_to_recordset($3::json) AS x(target text, type text, evidence text, method text, status text)
+         ON CONFLICT (source_id, target_url, type) DO UPDATE SET evidence = EXCLUDED.evidence, observed_at = EXCLUDED.observed_at, target_id = COALESCE(relationships.target_id, EXCLUDED.target_id)`,
+        [resourceId, record.fetchedAt, JSON.stringify(record.relationships.map((r) => ({ target: r.target, type: r.type, evidence: r.evidence, method: r.method, status: r.status })))],
+      );
+    }
+    await client.query(`DELETE FROM snapshots WHERE resource_id = $1 AND id NOT IN (SELECT id FROM snapshots WHERE resource_id = $1 ORDER BY id DESC LIMIT $2)`, [resourceId, SYSTEM_RETENTION.snapshotsPerResource]);
+    await client.query(`UPDATE resources SET snapshot_count = (SELECT COUNT(*) FROM snapshots WHERE resource_id = $1) WHERE id = $1`, [resourceId]);
+    if (opts.index) {
+      await client.query(
+        `INSERT INTO corpus_docs (resource_id, title, description, meta, body, url) VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (resource_id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, meta = EXCLUDED.meta, body = EXCLUDED.body, url = EXCLUDED.url`,
+        [resourceId, redactDiagnostic(redactSecrets(record.title ?? "").text).text, redactDiagnostic(redactSecrets(record.description ?? "").text).text, redactDiagnostic(redactSecrets(metaText(record)).text).text, redactForIndex(opts.text, TEXT_EXCERPT).replace(/\u0000/g, ""), record.finalUrl],
+      );
+      await client.query(`UPDATE corpus_docs SET rank_tsv = ${RANK_TSV} WHERE resource_id = $1`, [resourceId]);
+      await client.query(`INSERT INTO corpus_titles (resource_id, tsv) SELECT resource_id, ${TITLE_TSV} FROM corpus_docs WHERE resource_id = $1 ON CONFLICT (resource_id) DO UPDATE SET tsv = EXCLUDED.tsv`, [resourceId]);
+    } else {
+      await client.query(`DELETE FROM corpus_docs WHERE resource_id = $1`, [resourceId]);
+      await client.query(`DELETE FROM corpus_titles WHERE resource_id = $1`, [resourceId]);
+    }
+    return sid;
+  }
+
   async linkDuplicates(resourceId: number, contentHash: string): Promise<number | null> {
     const r = await this.q<{ id: string }>(`SELECT id FROM resources WHERE content_hash = $1 AND id != $2 AND duplicate_of IS NULL ORDER BY id LIMIT 1`, [contentHash, resourceId]);
     return r.rows[0] ? Number(r.rows[0].id) : null;
   }
 
   async event(resourceId: number | null, type: string, detail?: string): Promise<void> {
-    await this.q(`INSERT INTO events (ts, resource_id, type, detail) VALUES ($1, $2, $3, $4)`, [new Date().toISOString(), resourceId, type, detail?.slice(0, 500).replace(/\u0000/g, "") ?? null]);
+    await this.q(`INSERT INTO events (ts, resource_id, type, detail) VALUES ($1, $2, $3, $4)`, [new Date().toISOString(), resourceId, type, (detail == null ? null : redactDiagnostic(detail).text.slice(0, 500))?.replace(/\u0000/g, "") ?? null]);
   }
 
   async eventsFor(resourceId: number, limit = 50) {
@@ -662,7 +830,7 @@ export class PgCorpus implements Corpus {
 
   async recordSourceRun(id: string, count: number, error: string | null, now: number): Promise<void> {
     await this.q(`INSERT INTO sources (id, last_run_at, last_count, last_error, runs) VALUES ($1,$2,$3,$4,1)
-      ON CONFLICT (id) DO UPDATE SET last_run_at = EXCLUDED.last_run_at, last_count = EXCLUDED.last_count, last_error = EXCLUDED.last_error, runs = sources.runs + 1`, [id, now, count, error]);
+      ON CONFLICT (id) DO UPDATE SET last_run_at = EXCLUDED.last_run_at, last_count = EXCLUDED.last_count, last_error = EXCLUDED.last_error, runs = sources.runs + 1`, [id, now, count, error == null ? null : redactDiagnostic(error).text]);
   }
 
   async stats() {

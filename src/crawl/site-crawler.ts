@@ -1,3 +1,4 @@
+import { credentialBearingUrl } from "../text/url-privacy.js";
 import { analyzeResponse, robotsAllows } from "../metadata/pipeline.js";
 import { C } from "../metadata/categories.js";
 import { safeFetch, type SafeResponse } from "../net/safe-fetch.js";
@@ -49,6 +50,8 @@ const SKIP_EXT = /\.(?:jpe?g|png|gif|webp|svg|ico|css|js|mjs|woff2?|ttf|eot|mp4|
 
 /** Canonicalise for frontier dedupe: lowercase host, drop fragment/tracking params, sort query, trim trailing slash. */
 export function canonicalizeUrl(raw: string): string | null {
+  // Never strip a credential-bearing fragment or tracking parameter and then fetch the result.
+  if (credentialBearingUrl(raw)) return null;
   try {
     const u = new URL(raw);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;

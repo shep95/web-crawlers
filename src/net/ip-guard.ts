@@ -1,3 +1,4 @@
+import { credentialBearingUrl } from "../text/url-privacy.js";
 import { BlockList, isIP } from "node:net";
 
 /**
@@ -73,6 +74,7 @@ export function checkUrl(raw: string, allowedSchemes = ["http", "https"]): UrlCh
   const scheme = url.protocol.replace(":", "");
   if (!allowedSchemes.includes(scheme)) return { ok: false, reason: "scheme_not_allowed" };
   if (url.username || url.password) return { ok: false, reason: "credentials_in_url" };
+  if (credentialBearingUrl(url.href)) return { ok: false, reason: "credential_query_in_url" };
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   if (!host) return { ok: false, reason: "missing_host" };
   if (host === "localhost" || BLOCKED_SUFFIXES.some((s) => host.endsWith(s))) {

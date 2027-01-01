@@ -37,6 +37,14 @@ export const httpExtractor: Extractor = {
       ctx.add(C.technical, "server", h.server, hdr("server"));
       ctx.add(C.technical, "poweredBy", h["x-powered-by"], hdr("x-powered-by"));
       if (h["content-length"]) ctx.add(C.technical, h["content-encoding"] ? "encodedContentLength" : "contentLength", Number(h["content-length"]), hdr("content-length"));
+      // These values are measured by the bounded transport, not inferred from Content-Length.
+      // Older/injected responses omit the counters, so do not claim unavailable evidence.
+      if (r.encodedAcceptedBytes !== undefined) {
+        ctx.add(C.technical, "encodedBodyReceivedBytes", r.encodedBytes, { ...observed, method: "fetch wire byte count" });
+        ctx.add(C.technical, "encodedBodyAcceptedBytes", r.encodedAcceptedBytes, { ...observed, method: "fetch encoded cap" });
+        ctx.add(C.technical, "encodedBodyTruncated", r.encodedTruncated, { ...observed, method: "fetch encoded cap" });
+        ctx.add(C.technical, "decodedBodyTruncated", r.decodedTruncated, { ...observed, method: "fetch decoded cap" });
+      }
       if (h["content-encoding"] && r.encodedBytes > 0 && r.body.length > 0 && !r.truncated) {
         ctx.add(C.technical, "compressionRatio", Number((r.body.length / r.encodedBytes).toFixed(2)), {
           ...observed,

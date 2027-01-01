@@ -1,3 +1,4 @@
+import { redactCredentialUrls } from "../text/url-privacy.js";
 /**
  * Credential redaction for everything the corpus stores or indexes (search text, titles, field values,
  * evidence excerpts). Pages sometimes publish live secrets by accident; the crawler records *that* a
@@ -25,10 +26,15 @@ export interface RedactionResult {
 
 export function redactSecrets(input: string): RedactionResult {
   const counts: Record<string, number> = {};
-  let text = input;
-  let total = 0;
+  // Withhold credential-bearing URLs before token matching can alter the URL.
+  const url = redactCredentialUrls(input);
+  let text = url.text;
+  let total = url.total;
+  if (url.userinfo) counts.url_credentials = url.userinfo;
+  if (url.total > url.userinfo) counts.credential_url = url.total - url.userinfo;
   for (const rule of RULES) {
     text = text.replace(rule.re, (...m: unknown[]) => {
+      if (rule.type === "secret_assignment" && String(m[2]).startsWith("[REDACTED:")) return String(m[0]);
       counts[rule.type] = (counts[rule.type] ?? 0) + 1;
       total++;
       const kept = rule.keep ? String(m[rule.keep] ?? "") : "";
@@ -40,6 +46,9 @@ export function redactSecrets(input: string): RedactionResult {
 
 /** Redacts strings inside any JSON-like value; returns the same reference when nothing matched. */
 export function redactValue<T>(value: T, acc: RedactionResult = { text: "", counts: {}, total: 0 }): { value: T; total: number; counts: Record<string, number> } {
+  const active = new WeakSet<object>();
+  const mark = (type: string) => { acc.total++; acc.counts[type] = (acc.counts[type] ?? 0) + 1; return `[REDACTED:${type}]`; };
+  const credentialField = (key: string) => /^(?:password|passwd|pwd|secret|token|accesstoken|authtoken|refreshtoken|idtoken|apikey|clientsecret|privatekey|secretkey|sessiontoken)$/i.test(key.replace(/[^a-z0-9]/gi, ""));
   const walk = (v: unknown, depth: number): unknown => {
     if (typeof v === "string") {
       const r = redactSecrets(v);
@@ -48,24 +57,24 @@ export function redactValue<T>(value: T, acc: RedactionResult = { text: "", coun
       for (const [k, n] of Object.entries(r.counts)) acc.counts[k] = (acc.counts[k] ?? 0) + n;
       return r.text;
     }
-    if (depth > 6 || v === null || typeof v !== "object") return v;
-    if (Array.isArray(v)) {
+    if (v === null || typeof v !== "object") return v;
+    if (depth > 24 || active.has(v)) return mark("structure_limit");
+    active.add(v);
+    try {
+      if (Array.isArray(v)) {
+        const out = v.map(x => walk(x, depth + 1));
+        return out.some((x, i) => x !== v[i]) ? out : v;
+      }
       let changed = false;
-      const out = v.map((x) => {
-        const y = walk(x, depth + 1);
-        if (y !== x) changed = true;
-        return y;
-      });
-      return changed ? out : v;
-    }
-    let changed = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      const y = walk(x, depth + 1);
-      if (y !== x) changed = true;
-      out[k] = y;
-    }
-    return changed ? out : v;
+      const entries: Array<[string, unknown]> = [];
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+        const key = walk(k, depth + 1) as string;
+        const y = credentialField(k) && x != null && x !== "" ? (typeof x === "string" && x.startsWith("[REDACTED:") ? x : mark("credential_field")) : walk(x, depth + 1);
+        if (key !== k || y !== x) changed = true;
+        entries.push([key, y]);
+      }
+      return changed ? Object.fromEntries(entries) : v;
+    } finally { active.delete(v); }
   };
   return { value: walk(value, 0) as T, total: acc.total, counts: acc.counts };
 }

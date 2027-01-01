@@ -1,3 +1,4 @@
+import { inflateIsolated, type InflateOptions } from "./inflate-worker.js";
 import { inflateRawSync } from "node:zlib";
 
 export interface ZipEntryInfo {
@@ -46,14 +47,28 @@ export function listZipEntries(buf: Buffer, maxEntries = 5000): ZipEntryInfo[] {
   return entries;
 }
 
-/** Inflate one entry with a hard output cap (zlib maxOutputLength) — immune to lying size headers. */
-export function readZipEntry(buf: Buffer, entry: ZipEntryInfo, maxBytes: number): Buffer {
+/** Validate and locate compressed bytes without following paths or links. */
+function zipEntryData(buf: Buffer, entry: ZipEntryInfo): Buffer {
   const p = entry.localOffset;
-  if (buf.readUInt32LE(p) !== 0x04034b50) throw new Error("zip: bad local header");
+  if (!Number.isSafeInteger(p) || p < 0 || p + 30 > buf.length || buf.readUInt32LE(p) !== 0x04034b50) throw new Error("zip: bad local header");
   const start = p + 30 + buf.readUInt16LE(p + 26) + buf.readUInt16LE(p + 28);
-  const data = buf.subarray(start, start + entry.compressedSize);
+  if (start > buf.length || entry.compressedSize > buf.length - start) throw new Error("zip: truncated entry");
   if (entry.encrypted) throw new Error("zip: entry is encrypted (no credentials)");
+  return buf.subarray(start, start + entry.compressedSize);
+}
+
+/** Inflate one entry with a hard output cap (zlib maxOutputLength). */
+export function readZipEntry(buf: Buffer, entry: ZipEntryInfo, maxBytes: number): Buffer {
+  const data = zipEntryData(buf, entry);
   if (entry.method === 0) return data.subarray(0, maxBytes);
   if (entry.method !== 8) throw new Error(`zip: unsupported method ${entry.method}`);
   return inflateRawSync(data, { maxOutputLength: maxBytes });
+}
+
+/** Archive crawler path: hard worker deadline for compressed entries. */
+export async function readZipEntryIsolated(buf: Buffer, entry: ZipEntryInfo, maxBytes: number, opts: InflateOptions): Promise<Buffer> {
+  const data = zipEntryData(buf, entry);
+  if (entry.method === 0) return data.subarray(0, maxBytes);
+  if (entry.method !== 8) throw new Error(`zip: unsupported method ${entry.method}`);
+  return inflateIsolated("deflate_raw", data, maxBytes, opts);
 }
