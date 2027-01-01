@@ -1,3 +1,4 @@
+import { hostBatches, mergeHostStats, type HostStats } from "./host-stats.js";
 import { credentialBearingUrl } from "../text/url-privacy.js";
 import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
 import { renewalDeadline } from "./lease-renewal.js";
@@ -386,6 +387,15 @@ export class PgCorpus implements Corpus {
   async hostStats(host: string) {
     const r = await this.q<{ pages: number; enqueued: number }>(`SELECT pages, enqueued FROM hosts WHERE host = $1`, [host]);
     return r.rows[0] ?? { pages: 0, enqueued: 0 };
+  }
+
+  async hostStatsBatch(hosts: readonly string[]): Promise<Map<string, HostStats>> {
+    const out = new Map<string, HostStats>();
+    for (const batch of hostBatches(hosts)) {
+      const r = await this.q<HostStats & { host: string }>(`SELECT host, pages, enqueued FROM hosts WHERE host = ANY($1::text[])`, [batch]);
+      mergeHostStats(out, batch, r.rows);
+    }
+    return out;
   }
 
   async frontierSize(): Promise<number> {

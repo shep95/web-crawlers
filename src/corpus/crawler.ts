@@ -1,3 +1,4 @@
+import { HOST_STATS_BATCH_SIZE } from "./host-stats.js";
 import { credentialBearingUrl } from "../text/url-privacy.js";
 import { CRAWL_LEASE_MS } from "./lease-renewal.js";
 import { startLeaseHeartbeat } from "./lease-heartbeat.js";
@@ -537,15 +538,17 @@ export class AutonomousCrawler extends EventEmitter {
     const refs: Reference[] = collectReferences(record, shared);
     const items: FrontierItem[] = [];
     const rejected = new Map<string, number>();
-    const load = new Map<string, number>();
-    const hostsSeen = [...new Set(refs.map((r) => { try { return new URL(r.url).hostname; } catch { return ""; } }).filter(Boolean))].slice(0, 200);
-    for (const h of hostsSeen) load.set(h, (await this.store.hostStats(h)).enqueued);
-    const hostLoad = (h: string) => load.get(h) ?? 0;
+    const hostsSeen = [...new Set(refs.map((r) => { try { return new URL(r.url).hostname; } catch { return ""; } }).filter(Boolean))].slice(0, HOST_STATS_BATCH_SIZE);
+    const statsByHost = await this.store.hostStatsBatch(hostsSeen);
+    const load = new Map([...statsByHost].map(([host, stats]) => [host, stats.enqueued]));
+    // No quota bypass on candidates outside the bounded lookup window.
+    const hostLoad = (h: string) => load.get(h) ?? this.deps.limits.hostBudget;
     for (const ref of refs) {
       const c = classifyReference(ref, { id: row.id, url: row.url, depth: row.depth, kind: record.kind, purpose: row.purpose }, this.deps.limits, hostLoad, this.deps.urlPolicy);
       if (!c) continue;
       if ("rejected" in c) {
-        rejected.set(c.rejected, (rejected.get(c.rejected) ?? 0) + 1);
+        const reason = c.rejected === "host_budget_exhausted" && !load.has(new URL(c.url).hostname) ? "host_lookup_window" : c.rejected;
+        rejected.set(reason, (rejected.get(reason) ?? 0) + 1);
         continue;
       }
       items.push(c);

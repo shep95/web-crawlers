@@ -182,6 +182,8 @@ export interface Corpus {
   recoverLeases(now: number): Promise<number>;
   enqueue(items: FrontierItem[], now?: number): Promise<number>;
   hostStats(host: string): Promise<{ pages: number; enqueued: number }>;
+  /** Return zero counters for requested hosts not yet seen; batch queries are bounded. */
+  hostStatsBatch(hosts: readonly string[]): Promise<Map<string, { pages: number; enqueued: number }>>;
   frontierSize(): Promise<number>;
   dueCount(now: number): Promise<number>;
   /** Lease up to n due resources, at most one in flight per host across all workers. */

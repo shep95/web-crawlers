@@ -1,3 +1,4 @@
+import { hostBatches, mergeHostStats, type HostStats } from "./host-stats.js";
 import { credentialBearingUrl } from "../text/url-privacy.js";
 import { redactSecrets as redactDiagnostic, redactValue } from "./redact.js";
 import { renewalDeadline } from "./lease-renewal.js";
@@ -250,6 +251,15 @@ export class SqliteCorpus implements Corpus {
 
   async hostStats(host: string) {
     return (this.db.prepare(`SELECT pages, enqueued FROM hosts WHERE host = ?`).get(host) as { pages: number; enqueued: number } | undefined) ?? { pages: 0, enqueued: 0 };
+  }
+
+  async hostStatsBatch(hosts: readonly string[]): Promise<Map<string, HostStats>> {
+    const out = new Map<string, HostStats>();
+    for (const batch of hostBatches(hosts)) {
+      const rows = this.db.prepare(`SELECT host, pages, enqueued FROM hosts WHERE host IN (${batch.map(() => "?").join(",")})`).all(...batch) as (HostStats & { host: string })[];
+      mergeHostStats(out, batch, rows);
+    }
+    return out;
   }
 
   async frontierSize(): Promise<number> {
